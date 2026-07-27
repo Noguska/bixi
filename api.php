@@ -773,10 +773,15 @@ switch ($action) {
         $statuses = [];
         $skipped = [];
 
+        // Always take the SVN status fresh, for both paths below. A file's status can
+        // change after it was reviewed (an unversioned file gets added, someone else
+        // commits it), and the review record's svnStatus is only a snapshot from review
+        // time — committing off it would re-`svn add` an already-versioned file.
+        $pending = [];
+        foreach (svn_status($project['path']) as $f) $pending[$f['path']] = $f['status'];
+
         if (is_array($explicit)) {
             // Commit an explicit selection, validated against the current pending set.
-            $pending = [];
-            foreach (svn_status($project['path']) as $f) $pending[$f['path']] = $f['status'];
             foreach ($explicit as $p) {
                 $rel = safe_rel_path((string)$p);
                 if (!isset($pending[$rel])) { $skipped[] = $rel; continue; } // no longer pending
@@ -789,15 +794,16 @@ switch ($action) {
             $data = reviews_load($project['id']);
             foreach ($data['entries'] as $rel => $entry) {
                 if ($entry['status'] !== 'approved') continue;
+                if (!isset($pending[$rel])) { $skipped[] = $rel; continue; } // no longer pending
                 if ($entry['hash'] !== review_hash($project['path'] . '/' . $rel)) {
                     $skipped[] = $rel; // changed since approval — do not commit
                     continue;
                 }
                 $paths[] = $rel;
-                $statuses[$rel] = $entry['svnStatus'];
+                $statuses[$rel] = $pending[$rel];
             }
             if (!$paths) fail('Nothing to commit: no valid approved files' .
-                ($skipped ? ' (' . count($skipped) . ' changed since approval)' : ''));
+                ($skipped ? ' (' . count($skipped) . ' no longer pending or changed since approval)' : ''));
         }
 
         $output = svn_commit($project['path'], $paths, $statuses, $message);

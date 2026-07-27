@@ -1280,6 +1280,23 @@ function eol_info(string $projectPath, array $relPaths): array {
 }
 
 /**
+ * Targets from an `svn add` that SVN rejected as already versioned (W150002),
+ * as repo-relative paths. `--parents` also reports versioned ancestors, so the
+ * reported paths are matched back against $relPaths and anything else ignored.
+ */
+function add_already_versioned(string $err, string $projectPath, array $relPaths): array {
+    if (!preg_match_all("/W150002: '(.+?)' is already under version control/", $err, $m)) return [];
+    $byAbs = [];
+    foreach ($relPaths as $rel) $byAbs[strtolower(norm_path($projectPath . '/' . $rel))] = $rel;
+    $hit = [];
+    foreach ($m[1] as $reported) {
+        $key = strtolower(norm_path($reported));
+        if (isset($byAbs[$key])) $hit[] = $byAbs[$key];
+    }
+    return $hit;
+}
+
+/**
  * Commit approved files. Adds unversioned ones first (with parents).
  * Returns svn commit output text.
  */
@@ -1291,7 +1308,19 @@ function svn_commit(string $projectPath, array $relPaths, array $statuses, strin
     }
     if ($toAdd) {
         $r = svn_run(array_merge(['add', '--parents', '--'], $toAdd), $projectPath);
-        if ($r['code'] !== 0) fail('svn add failed: ' . trim($r['err']), 500);
+        if ($r['code'] !== 0) {
+            // A target that became versioned between the status read and now (added
+            // in another client, say) makes svn add reject the whole batch without
+            // adding anything. Those targets already are what the add was for, so
+            // drop them and retry with the rest; anything else is a real failure.
+            $versioned = add_already_versioned($r['err'], $projectPath, $toAdd);
+            $rest = array_values(array_diff($toAdd, $versioned));
+            if (!$versioned) fail('svn add failed: ' . trim($r['err']), 500);
+            if ($rest) {
+                $r = svn_run(array_merge(['add', '--parents', '--'], $rest), $projectPath);
+                if ($r['code'] !== 0) fail('svn add failed: ' . trim($r['err']), 500);
+            }
+        }
     }
 
     $targets = tempnam(sys_get_temp_dir(), 'svnci');
