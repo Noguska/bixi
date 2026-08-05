@@ -3328,9 +3328,21 @@ function renderCommitBar() {
 async function doCommit({ message, paths = null }) {
   const params = { id: state.project.id, message };
   if (paths) params.paths = paths;
-  const data = await api('commit', params);
+  let data = await api('commit', params);
+  // The server refuses to silently drop files that changed after approval (or are
+  // no longer pending): it commits nothing and reports them instead. Show exactly
+  // what would be left out and let the user commit the rest — or bail entirely.
+  if (data.needsConfirm) {
+    const goAhead = await confirmPartialCommit(data);
+    if (!goAhead) {
+      toast('Commit cancelled — nothing was committed.');
+      await refreshStatus();   // prunes the stale approvals so the UI matches reality
+      return;
+    }
+    data = await api('commit', { ...params, force: true });
+  }
   let msg = data.output || `Committed ${data.committed.length} file(s).`;
-  if (data.skipped.length) msg += `\n⚠ Skipped (no longer pending / changed): ${data.skipped.join(', ')}`;
+  if (data.skipped.length) msg += `\n⚠ Skipped (no longer pending / changed): ${data.skipped.map(s => s.path).join(', ')}`;
   toast(msg, 'ok');
   saveCommitDraft(state.project.id, '');   // committed — discard the saved draft
   state.selPath = null; state.diff = null;
@@ -3343,6 +3355,38 @@ async function doCommit({ message, paths = null }) {
     toast('Commit succeeded, but the post-commit update failed: ' + err.message, 'err');
   }
   await refreshStatus();
+}
+
+// Warn that some approved files won't be in the commit (edited after approval, or no
+// longer pending) and ask whether to commit the rest. Resolves true to proceed.
+function confirmPartialCommit({ paths, skipped }) {
+  return new Promise(resolve => {
+    const reasons = { changed: 'changed since approval', missing: 'no longer pending' };
+    const overlay = document.createElement('div');
+    overlay.className = 'modal-overlay';
+    overlay.innerHTML = `
+      <div class="modal">
+        <h3>Some approved files can’t be committed</h3>
+        <p class="warn-text">These files changed after you reviewed them (or are no longer
+        pending), so they will <b>not</b> be included:</p>
+        <div class="skip-list">${skipped.map(s => `
+          <div class="skip-item"><span class="skip-path">${esc(s.path)}</span>
+          <span class="skip-why">${reasons[s.reason] || esc(s.reason)}</span></div>`).join('')}
+        </div>
+        <p class="warn-text">Re-review them to include them in a later commit.</p>
+        <div class="macts">
+          <button class="btn" id="pc-cancel">Cancel</button>
+          <button class="btn primary" id="pc-commit">Commit the other ${paths.length} file(s)</button>
+        </div>
+      </div>`;
+    document.body.appendChild(overlay);
+    const close = ok => { overlay.remove(); document.removeEventListener('keydown', onEsc); resolve(ok); };
+    function onEsc(e) { if (e.key === 'Escape') close(false); }
+    document.addEventListener('keydown', onEsc);
+    overlay.onclick = e => { if (e.target === overlay) close(false); };
+    $('#pc-cancel', overlay).onclick = () => close(false);
+    $('#pc-commit', overlay).onclick = () => close(true);
+  });
 }
 
 // Pick a past commit message to (re)use. Fetches recent working-copy history,

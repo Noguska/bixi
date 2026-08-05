@@ -769,9 +769,10 @@ switch ($action) {
         if ($message === '') fail('Commit message is required');
 
         $explicit = req()['paths'] ?? null;   // optional: commit exactly these (multi-select dialog)
+        $force = !empty(req()['force']);      // client confirmed committing despite skipped files
         $paths = [];
         $statuses = [];
-        $skipped = [];
+        $skipped = [];   // [{path, reason: 'changed'|'missing'}] — approved but not committable
 
         // Always take the SVN status fresh, for both paths below. A file's status can
         // change after it was reviewed (an unversioned file gets added, someone else
@@ -784,7 +785,10 @@ switch ($action) {
             // Commit an explicit selection, validated against the current pending set.
             foreach ($explicit as $p) {
                 $rel = safe_rel_path((string)$p);
-                if (!isset($pending[$rel])) { $skipped[] = $rel; continue; } // no longer pending
+                if (!isset($pending[$rel])) {
+                    $skipped[] = ['path' => $rel, 'reason' => 'missing'];
+                    continue;
+                }
                 $paths[] = $rel;
                 $statuses[$rel] = $pending[$rel];
             }
@@ -794,9 +798,12 @@ switch ($action) {
             $data = reviews_load($project['id']);
             foreach ($data['entries'] as $rel => $entry) {
                 if ($entry['status'] !== 'approved') continue;
-                if (!isset($pending[$rel])) { $skipped[] = $rel; continue; } // no longer pending
+                if (!isset($pending[$rel])) {
+                    $skipped[] = ['path' => $rel, 'reason' => 'missing'];
+                    continue;
+                }
                 if ($entry['hash'] !== review_hash($project['path'] . '/' . $rel)) {
-                    $skipped[] = $rel; // changed since approval — do not commit
+                    $skipped[] = ['path' => $rel, 'reason' => 'changed']; // changed since approval
                     continue;
                 }
                 $paths[] = $rel;
@@ -804,6 +811,15 @@ switch ($action) {
             }
             if (!$paths) fail('Nothing to commit: no valid approved files' .
                 ($skipped ? ' (' . count($skipped) . ' no longer pending or changed since approval)' : ''));
+        }
+
+        // The user's view of the approved set can be stale — a file edited after
+        // approval would silently drop out of the commit. Instead of committing a
+        // partial set behind their back, stop here and report; the client shows the
+        // skipped files and retries with force=true if the user says go ahead.
+        if ($skipped && !$force) {
+            json_out(['ok' => true, 'needsConfirm' => true,
+                      'paths' => $paths, 'skipped' => $skipped]);
         }
 
         $output = svn_commit($project['path'], $paths, $statuses, $message);
