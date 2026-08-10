@@ -93,7 +93,7 @@ async function runFileOp(path, fn) {
 // These get an AbortController — the status bar shows an × for them, and callers
 // may pass opts.timeoutMs for an automatic client-side abort.
 const ABORTABLE_ACTIONS = new Set([
-  'projects', 'status', 'dirs', 'commit_stats', 'diff', 'update_check', 'log', 'revdiff',
+  'projects', 'status', 'dirs', 'commit_stats', 'diff', 'update_check', 'pending_counts', 'log', 'revdiff',
   'eol_info', 'eol_scan', 'props_get', 'get_ignore',
   'merge_list', 'merge_log', 'merge_eligible', 'merge_preview',
   'master_status', 'settings_get',
@@ -157,6 +157,7 @@ const OP_LABELS = {
   status: 'Refreshing status…', dirs: 'Loading folders…', commit_stats: 'Loading commit stats…', diff: 'Loading diff…',
   eol_info: 'Checking line endings…', eol_scan: 'Scanning line endings…', eol_fix: 'Fixing line endings…',
   commit: 'Committing…', revert: 'Reverting…', update: 'Updating from SVN…', update_check: 'Checking for updates…',
+  pending_counts: 'Counting pending changes…',
   add: 'Adding to SVN…', delete: 'Deleting…', move: 'Moving…', cleanup: 'Running svn cleanup…', review: 'Saving review…',
   log: 'Loading history…', revdiff: 'Loading revision diff…',
   extdiff: 'Opening diff in TortoiseSVN…', open_path: 'Opening file…', reveal: 'Revealing in Explorer…',
@@ -460,16 +461,11 @@ function renderDashboard(app) {
         <button class="btn sm ghost danger" data-del="${p.id}">Remove</button>
         <div class="proj-update" data-upd="${p.id}"><button class="btn sm" disabled><span class="spinner"></span> Update</button></div>
       </div>`).join('');
-    // Kick off an update check per project (queued one-at-a-time inside
-    // checkProjectUpdate; every card shows its spinner immediately). Cards whose
-    // check already completed this session restore the cached result instead —
-    // this is how the queue resumes after a trip into a project.
-    state.projects.forEach(p => {
-      const cached = updCheckCache.get(p.id);
-      if (cached) applyUpdateCheckResult(p.id, cached);
-      else if (!updateCheckPending(p.id)) checkProjectUpdate(p.id);
-    });
-    pumpUpdateChecks();   // resume anything queued while a project view was open
+    // Paint from the last known state, then refresh: one local request for every
+    // card's pending count, then the per-project network checks one at a time.
+    // Results cached this session are reused, so the pass resumes where it left
+    // off after a trip into a project.
+    refreshDashboardCards();
     const updAll = $('#btn-update-all', app);
     if (updAll) updAll.onclick = updateAllProjects;
   }
@@ -588,7 +584,7 @@ function dashProjectMenu(p) {
     { label: 'Copy', icon: 'copy', submenu: copyItems },
     { separator: true },
     { label: 'Update', icon: 'update', onClick: () => runProjectUpdate(p.id) },
-    { label: 'Re-check Status', icon: 'recheck', onClick: () => checkProjectUpdate(p.id) },
+    { label: 'Re-check Status', icon: 'recheck', onClick: () => recheckProject(p.id) },
     { label: 'History…', icon: 'history', onClick: () => openHistory('', p.id) },
     { label: 'SVN Cleanup…', icon: 'cleanup', onClick: () => openCleanupModal('', p.name, p) },
     { separator: true },
@@ -605,39 +601,151 @@ function setProjectUpdateSlot(id, html) {
   if (slot) slot.innerHTML = html;
 }
 
-// Ajax check whether the repo is ahead of this working copy. The Update button
-// stays disabled (greyed) while loading, then becomes an active primary button
-// if an update is available, or shows a disabled "Up to date" state otherwise.
+// --------------------------------------------------------- dashboard cards
 //
-// Checks run through a one-at-a-time queue: the app is normally served by PHP's
-// built-in server, which handles a single request at a time (its worker pool is
-// fork-based — unavailable on Windows). Firing every project's check concurrently
-// made them queue server-side while each one's 20s client timer kept ticking, so
-// every project behind one slow check falsely reported "Unreachable". Queuing
-// client-side scopes each timeout to its own request.
+// Each card carries two independent facts, and they are fetched separately
+// because they cost wildly different amounts:
+//
+//   pending count  — purely local `svn status`, no network. All projects come
+//                    back in ONE `pending_counts` request.
+//   update button  — needs the repository HEAD, i.e. a network round-trip per
+//                    project (up to 15s server-side when the repo is unreachable).
+//
+// They used to arrive together, which meant every card's count was stuck behind
+// its own — and every earlier project's — network call. Now the counts land
+// first, in one request, and the slow remote checks fill the buttons in after.
+//
+// Remote checks run through a one-at-a-time queue: the app is normally served by
+// PHP's built-in server, which handles a single request at a time (its worker
+// pool is fork-based — unavailable on Windows). Firing every project's check
+// concurrently made them queue server-side while each one's 20s client timer kept
+// ticking, so every project behind one slow check falsely reported "Unreachable".
+// Queuing client-side scopes each timeout to its own request.
 //
 // The queue only runs while the dashboard is showing: opening a project drops
 // whatever is still queued so those checks don't compete with the project view's
 // own requests (an already in-flight check just finishes). Completed results are
 // cached, so returning to the dashboard resumes where the queue left off —
 // already-checked cards restore instantly and only the rest re-check.
-let updCheckQueue = [];            // [{id, resolve}] awaiting a check
+let updCheckQueue = [];            // [{id, resolve}] awaiting a remote check
 let updCheckBusy = false;          // a checkProjectUpdateNow is in flight
 let updCheckInFlight = null;       // id of the check currently in flight
-const updCheckCache = new Map();   // id → last successful result (see applyUpdateCheckResult)
+const updCheckCache = new Map();   // id → last successful update_check payload
+let dashPass = 0;                  // guards a superseded refresh pass
+
+// Repo hosts that failed this pass. One unreachable host used to cost 20s per
+// project pointing at it; after the first failure the rest report immediately.
+const unreachableHosts = new Set();
+
+function projectHost(id) {
+  const url = state.projects.find(p => p.id === id)?.url || '';
+  const m = url.match(/^[a-z+-]+:\/\/([^/]+)/i);
+  return m ? m[1].toLowerCase() : '';
+}
+
+// ---- persistence: last known card state, so a reload paints before any I/O ----
+
+const DASH_STORE_KEY = 'bixi.dashcards.v1';
+
+function dashStoreLoad() {
+  try { return JSON.parse(localStorage.getItem(DASH_STORE_KEY)) || {}; }
+  catch { return {}; }
+}
+
+function dashStoreSave(id, patch) {
+  try {
+    const all = dashStoreLoad();
+    all[id] = { ...(all[id] || {}), ...patch, when: Date.now() };
+    localStorage.setItem(DASH_STORE_KEY, JSON.stringify(all));
+  } catch { /* private mode / quota — the cards just don't pre-paint next time */ }
+}
+
+function agoText(ms) {
+  const s = Math.max(0, Math.round((Date.now() - ms) / 1000));
+  if (s < 90) return 'moments ago';
+  if (s < 5400) return `${Math.round(s / 60)} min ago`;
+  if (s < 129600) return `${Math.round(s / 3600)} h ago`;
+  return `${Math.round(s / 86400)} d ago`;
+}
+
+// ---- painting ----
+
+function paintProjectCount(id, c) {
+  const cnt = document.querySelector(`[data-pcount="${id}"]`);
+  if (!cnt) return;
+  if (c.error) { cnt.className = 'pcount'; cnt.textContent = c.error; return; }
+  if (typeof c.pendingCount !== 'number') return;
+  cnt.className = c.pendingCount > 0 ? 'pcount pending' : 'pcount clean';
+  cnt.textContent = c.pendingCount > 0 ? `${c.pendingCount} pending` : '✓ Clean';
+}
+
+// `stale` marks a value restored from a previous session — shown as-is (no
+// spinner: a known answer beats a placeholder) but labelled in the tooltip.
+function paintProjectUpdate(id, d, { stale = false, when = 0 } = {}) {
+  if (typeof d.updateAvailable !== 'boolean') return;
+  const age = stale && when ? ` · as of ${agoText(when)}, rechecking…` : '';
+  setProjectUpdateSlot(id, d.updateAvailable
+    ? `<button class="btn sm primary" data-update-btn="${id}" title="r${d.localRevision} → r${d.headRevision}${age}">`
+      + `${icon('update')} Update <span class="upd-rev">r${d.headRevision}</span></button>`
+    : `<button class="btn sm" disabled title="r${d.localRevision} — up to date${age}">Up to date</button>`);
+}
+
+// ---- the refresh pass renderDashboard kicks off ----
+
+async function refreshDashboardCards() {
+  const pass = ++dashPass;
+  unreachableHosts.clear();
+
+  // 1. Instant: whatever we knew at the end of the last session.
+  const saved = dashStoreLoad();
+  for (const p of state.projects) {
+    const s = saved[p.id];
+    if (!s) continue;
+    paintProjectCount(p.id, s);
+    paintProjectUpdate(p.id, s, { stale: true, when: s.when });
+  }
+  // 2. Local, one request, no network: every card's pending count.
+  await loadPendingCounts();
+  if (pass !== dashPass || state.view !== 'dashboard') return;
+
+  // 3. Remote HEAD checks, one at a time. A card already showing a remembered
+  // answer keeps it (no spinner) until its fresh result lands.
+  for (const p of state.projects) {
+    const cached = updCheckCache.get(p.id);
+    if (cached) paintProjectUpdate(p.id, cached);
+    else if (!updateCheckPending(p.id)) checkProjectUpdate(p.id, { spinner: !saved[p.id] });
+  }
+  pumpUpdateChecks();
+}
+
+async function loadPendingCounts(ids = null) {
+  try {
+    const d = await api('pending_counts', ids ? { ids } : {});
+    for (const [id, c] of Object.entries(d.counts || {})) {
+      paintProjectCount(id, c);
+      if (typeof c.pendingCount === 'number') dashStoreSave(id, { pendingCount: c.pendingCount });
+    }
+  } catch { /* counts stay as restored/blank; the cards are still usable */ }
+}
 
 // True if a fresh result for this project is already on its way (queued or in
-// flight) — renderDashboard uses this to avoid queueing duplicate checks.
+// flight) — used to avoid queueing duplicate checks.
 function updateCheckPending(id) {
   return updCheckInFlight === id || updCheckQueue.some(j => j.id === id);
 }
 
-function checkProjectUpdate(id) {
-  setProjectUpdateSlot(id, `<button class="btn sm" disabled><span class="spinner"></span> Update</button>`);
+function checkProjectUpdate(id, { spinner = true } = {}) {
+  if (spinner) setProjectUpdateSlot(id, `<button class="btn sm" disabled><span class="spinner"></span> Update</button>`);
   return new Promise(resolve => {
     updCheckQueue.push({ id, resolve });
     pumpUpdateChecks();
   });
+}
+
+// Re-read both halves of one card: the local pending count and the remote HEAD.
+async function recheckProject(id) {
+  await loadPendingCounts([id]);
+  await checkProjectUpdate(id);
 }
 
 async function pumpUpdateChecks() {
@@ -659,30 +767,25 @@ function dropQueuedUpdateChecks() {
   for (const job of updCheckQueue.splice(0)) job.resolve();
 }
 
-function applyUpdateCheckResult(id, r) {
-  setProjectUpdateSlot(id, r.slot);
-  const cnt = document.querySelector(`[data-pcount="${id}"]`);
-  if (cnt && r.pcount) { cnt.className = r.pcount.cls; cnt.textContent = r.pcount.text; }
-}
-
 async function checkProjectUpdateNow(id) {   // never rejects, so the queue can't stall
+  const host = projectHost(id);
+  if (host && unreachableHosts.has(host)) {
+    setProjectUpdateSlot(id,
+      `<button class="btn sm" disabled title="${esc(host)} was unreachable — skipped">Unreachable</button>`);
+    return;
+  }
   try {
     // Client-side backstop over the server's own 15s svn timeout, so the spinner
     // clears even if the request itself stalls (VPN down / IP-firewalled repo).
     const d = await api('update_check', { id }, { timeoutMs: 20000 });
-    const r = {
-      pcount: d.pendingCount > 0
-        ? { cls: 'pcount pending', text: `${d.pendingCount} pending` }
-        : { cls: 'pcount clean', text: '✓ Clean' },
-      slot: d.updateAvailable
-        ? `<button class="btn sm primary" data-update-btn="${id}" title="r${d.localRevision} → r${d.headRevision}">`
-          + `${icon('update')} Update <span class="upd-rev">r${d.headRevision}</span></button>`
-        : `<button class="btn sm" disabled title="r${d.localRevision} — up to date">Up to date</button>`,
-    };
-    updCheckCache.set(id, r);   // failures aren't cached — they retry on the next dashboard visit
-    applyUpdateCheckResult(id, r);
+    updCheckCache.set(id, d);   // failures aren't cached — they retry on the next dashboard visit
+    paintProjectUpdate(id, d);
+    dashStoreSave(id, {
+      localRevision: d.localRevision, headRevision: d.headRevision, updateAvailable: d.updateAvailable,
+    });
   } catch (err) {
     const unreachable = /timed out|unreachable/i.test(err.message);
+    if (unreachable && host) unreachableHosts.add(host);
     setProjectUpdateSlot(id,
       `<button class="btn sm" disabled title="${esc(err.message)}">${unreachable ? 'Unreachable' : 'Check failed'}</button>`);
   }
@@ -697,7 +800,7 @@ async function runProjectUpdate(id) {
   } catch (err) {
     toast(err.message, 'err');
   }
-  await checkProjectUpdate(id);
+  await recheckProject(id);   // an update moves both the revision and the pending set
 }
 
 // Update All: `svn update` every registered project, strictly one at a time —
@@ -716,7 +819,7 @@ async function updateAllProjects() {
     setProjectUpdateSlot(p.id, `<button class="btn sm" disabled><span class="spinner"></span> Updating…</button>`);
     try { await api('update', { id: p.id }); done++; }
     catch (err) { failures.push(`${p.name}: ${err.message}`); }
-    await checkProjectUpdate(p.id);
+    await recheckProject(p.id);
   }
   if (btn) { btn.disabled = false; btn.innerHTML = `${icon('update')} Update All`; }
   if (failures.length) toast(`Updated ${done} of ${state.projects.length} — failed: ${failures.join(' · ')}`, 'err');
@@ -1038,14 +1141,15 @@ async function openProject(id) {
   state.loading = true;
   location.hash = 'p=' + id;
   render();
-  // Quick loads first: the directory tree (filesystem walk) and commit stats fill
-  // in without waiting on the svn status round-trip, which can be much slower.
-  loadDirs();
-  loadCommitStats();
-  await refreshStatus({ sideLoads: false });
+  // Status first, side loads after (refreshStatus fires them itself once the file
+  // list has rendered). They used to go first, on the assumption they'd overlap —
+  // but the app-mode server (`php -S`) handles one request at a time and cannot be
+  // made concurrent on Windows, so an early /dirs walk simply queued ahead of the
+  // status call and stalled the file list behind it.
+  await refreshStatus();
 }
 
-async function refreshStatus({ sideLoads = true } = {}) {
+async function refreshStatus() {
   state.loading = true;
   renderStats();
   renderCommitBar();   // reflect the loading lock immediately
@@ -1071,9 +1175,10 @@ async function refreshStatus({ sideLoads = true } = {}) {
   // Re-pull the diff for the file that's still open so the panel reflects the
   // current working copy (e.g. after an external edit or an svn operation).
   if (state.selPath && state.files.some(f => f.path === state.selPath)) loadDiff(state.selPath);
-  // Fetch the directory tree and commit stats separately so they never block this
-  // render (openProject fires them itself, ahead of the status call).
-  if (sideLoads) { loadDirs(); loadCommitStats(); }
+  // Directory tree and commit stats come after the file list has rendered, so
+  // neither can delay it on the single-request-at-a-time app-mode server.
+  loadDirs();
+  loadCommitStats();
 }
 
 // Load every working-copy directory (for change-free folders in the tree) out of
@@ -1081,17 +1186,24 @@ async function refreshStatus({ sideLoads = true } = {}) {
 // already renders from pending files immediately; this fills in the rest when it
 // arrives. A token guards against a stale response applying after the user has
 // switched projects or toggled show-ignored (which kicks off a newer load).
+//
+// Two-step by design: the first call takes the server's cached list (instant), and
+// if that's what came back we immediately ask for a rebuild so newly created or
+// removed folders show up. Only the rebuild pays the multi-second walk, and it
+// runs with the tree already on screen.
 let dirsToken = 0;
-async function loadDirs() {
+async function loadDirs({ refresh = false } = {}) {
   const token = ++dirsToken;
   const projectId = state.project?.id;
   const includeIgnored = state.showIgnored;
   if (!projectId) return;
   try {
-    const data = await api('dirs', { id: projectId, includeIgnored });
+    const data = await api('dirs', { id: projectId, includeIgnored, refresh });
     if (token !== dirsToken || state.project?.id !== projectId) return;   // superseded
     state.dirs = data.dirs ?? [];
     renderTree();
+    // The rebuild answers with cached:false, so this recurses exactly once.
+    if (data.cached) loadDirs({ refresh: true });
   } catch { /* tree still works from the pending-file dirs */ }
 }
 

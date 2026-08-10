@@ -32,4 +32,9 @@ echo "(Press Ctrl+C to stop.)"
     fi
 ) >/dev/null 2>&1 &
 
-exec php -S "127.0.0.1:${PORT}" -t "${DIR}"
+# Serve several requests at once (fork-based, so POSIX only — on Windows the
+# built-in server is strictly one-at-a-time), and keep opcache on so api.php +
+# lib/ aren't re-parsed for every request.
+export PHP_CLI_SERVER_WORKERS="${PHP_CLI_SERVER_WORKERS:-4}"
+
+exec php -d opcache.enable=1 -d opcache.enable_cli=1 -S "127.0.0.1:${PORT}" -t "${DIR}"

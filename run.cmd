@@ -23,4 +23,13 @@ if errorlevel 1 (
 echo Starting Bixi at http://127.0.0.1:%PORT%/
 echo (Leave this window open. Close it to stop the server.)
 start "" "http://127.0.0.1:%PORT%/"
-php -S 127.0.0.1:%PORT% -t "%~dp0"
+
+rem  opcache: the CLI server re-parses api.php + lib/ on every single request
+rem  otherwise. Harmless no-op if the extension isn't built in.
+rem
+rem  NOTE: the built-in server handles ONE request at a time here. Its worker pool
+rem  (PHP_CLI_SERVER_WORKERS) is fork-based and does nothing on Windows, so
+rem  requests queue. The app is written to expect that. For a large working copy
+rem  with several projects, serving the folder from Apache/XAMPP instead gives you
+rem  real concurrency.
+php -d opcache.enable=1 -d opcache.enable_cli=1 -S 127.0.0.1:%PORT% -t "%~dp0"

@@ -301,8 +301,22 @@ switch ($action) {
         // Every working-copy directory (incl. change-free ones) for the nav tree.
         // Loaded separately from `status` so its full-tree scan never blocks the
         // initial file-list render. Honors the show-ignored toggle.
+        //
+        // The scan is the most expensive call in the app (a recursive walk of the
+        // whole working copy: 4-5 s on larger trees), so a cached list is served
+        // immediately when one exists and the client re-requests with refresh=1 to
+        // rebuild it in the background. Only that second call pays the walk.
         $project = project_get(req_str('id'));
-        json_out(['ok' => true, 'dirs' => wc_dirs($project['path'], !empty(req()['includeIgnored']))]);
+        $inc = !empty(req()['includeIgnored']);
+        if (empty(req()['refresh'])) {
+            $cached = dirs_cache_load($project['id'], $inc);
+            if ($cached !== null) {
+                json_out(['ok' => true, 'dirs' => $cached['dirs'], 'cached' => true, 'when' => $cached['when']]);
+            }
+        }
+        $dirs = wc_dirs($project['path'], $inc);
+        dirs_cache_save($project['id'], $inc, $dirs);
+        json_out(['ok' => true, 'dirs' => $dirs, 'cached' => false, 'when' => gmdate('c')]);
     }
 
     // ---------------------------------------------------------------- diff
@@ -378,10 +392,9 @@ switch ($action) {
         if ($verdict === 'clear') {
             unset($data['entries'][$rel]);
         } else {
-            $data['entries'][$rel] = [
+            $data['entries'][$rel] = review_stamp($project['path'] . '/' . $rel) + [
                 'status' => $verdict,
                 'notes' => $verdict === 'rejected' ? $notes : null,
-                'hash' => review_hash($project['path'] . '/' . $rel),
                 'svnStatus' => req_str('svnStatus', ''),
                 'when' => gmdate('c'),
             ];
@@ -392,21 +405,44 @@ switch ($action) {
 
     // ------------------------------------------------------ update / revert
 
+    case 'pending_counts': {
+        // Dashboard, local half: the pending-change count + base revision for every
+        // registered project in ONE request, with no network access at all.
+        //
+        // These used to ride along inside update_check, which meant every card's
+        // count sat behind that project's `svn info -r HEAD` round-trip — and since
+        // the checks run one at a time, behind every earlier project's too. Split
+        // out, the whole dashboard fills in with counts before any network call
+        // starts, and an unreachable repo can't hide them.
+        $ids = req()['ids'] ?? null;
+        $want = is_array($ids) ? array_flip(array_filter($ids, 'is_string')) : null;
+        $counts = [];
+        foreach (projects_all() as $p) {
+            if ($want !== null && !isset($want[$p['id']])) continue;
+            if (!is_dir($p['path'])) {
+                $counts[$p['id']] = ['error' => 'Folder not found'];
+                continue;
+            }
+            $files = svn_status($p['path'], false, false, true);   // soft: one bad WC can't sink the batch
+            $counts[$p['id']] = $files === null
+                ? ['error' => 'Not a working copy']
+                : ['pendingCount' => count($files)];
+        }
+        json_out(['ok' => true, 'counts' => $counts]);
+    }
+
     case 'update_check': {
-        // Read-only: is the repo ahead of this working copy? Compares the WC base
-        // revision to the repository HEAD (one network round-trip via -r HEAD).
+        // Dashboard, remote half: is the repo ahead of this working copy? Compares
+        // the WC base revision to the repository HEAD (one network round-trip via
+        // -r HEAD). The pending count is NOT computed here — see `pending_counts`.
         $project = project_get(req_str('id'));
         $local = (int)svn_info($project['path'])['revision'];
         $head  = svn_remote_revision($project['path']);
-        // Local-only `svn status` (one call, no network) for the pending-change
-        // count shown on the dashboard card — same total the project view reports.
-        $pendingCount = count(svn_status($project['path']));
         json_out([
             'ok' => true,
             'localRevision' => $local,
             'headRevision' => $head,
             'updateAvailable' => $head !== null && $head > $local,
-            'pendingCount' => $pendingCount,
         ]);
     }
 
@@ -415,6 +451,7 @@ switch ($action) {
         $rel = req_str('path', '');               // '' = whole working copy
         $target = $rel === '' ? '.' : safe_rel_path($rel);
         $output = svn_update($project['path'], $target);
+        dirs_cache_clear($project['id']);   // an update is the one op that reshapes the folder tree
         json_out(['ok' => true, 'output' => $output !== '' ? $output : 'Already up to date.']);
     }
 
@@ -802,6 +839,9 @@ switch ($action) {
                     $skipped[] = ['path' => $rel, 'reason' => 'missing'];
                     continue;
                 }
+                // Deliberately the full hash, not review_entry_matches()'s size+mtime
+                // fast path: this is the last gate before an actual commit, it only
+                // covers the approved set, and it runs once — not on every refresh.
                 if ($entry['hash'] !== review_hash($project['path'] . '/' . $rel)) {
                     $skipped[] = ['path' => $rel, 'reason' => 'changed']; // changed since approval
                     continue;

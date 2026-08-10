@@ -199,13 +199,20 @@ function svn_check_auth(string $username, string $password, string $url): array 
     return ['ok' => false, 'error' => 'Could not verify credentials: ' . ($err !== '' ? $err : 'svn exited with code ' . $r['code'])];
 }
 
-/** Verify a path is an SVN working copy; returns info or fails. */
+/**
+ * Verify a path is an SVN working copy; returns info or fails. Memoized per path
+ * for the life of the request — a single project load asks for the same working
+ * copy's revision from more than one endpoint, and each miss costs an svn process
+ * spawn (30-120 ms measured).
+ */
 function svn_info(string $path): array {
+    static $cache = [];
+    if (isset($cache[$path])) return $cache[$path];
     $r = svn_run(['info', '--xml', '.'], $path);
     if ($r['code'] !== 0) fail('Not an SVN working copy: ' . trim($r['err']));
     $xml = simplexml_load_string($r['out']);
     $entry = $xml->entry;
-    return [
+    return $cache[$path] = [
         'url' => (string)$entry->url,
         'root' => (string)$entry->repository->root,
         'revision' => (string)$entry['revision'],
@@ -259,16 +266,27 @@ function svn_remote_revision(string $path): ?int {
  *  'revision' => int|null, 'mtime' => int|null].  `revision` is the working-copy
  * base revision of the entry (null for unversioned/added items that have no base
  * revision yet); `mtime` is filemtime() (null for deleted/missing files).
+ *
+ * $soft returns null instead of failing the whole request when svn errors — for
+ * batch callers (the dashboard sweep) where one broken working copy must not take
+ * the other projects' results down with it.
  */
-function svn_status(string $path, bool $includeIgnored = false, bool $includeUnmodified = false): array {
+function svn_status(string $path, bool $includeIgnored = false, bool $includeUnmodified = false,
+                    bool $soft = false): ?array {
     $args = ['status', '--xml', '--ignore-externals'];
     if ($includeIgnored) $args[] = '--no-ignore';   // surface ignored items too
     if ($includeUnmodified) $args[] = '-v';          // verbose: also list unchanged versioned files
     $args[] = '.';
     $r = svn_run($args, $path);
-    if ($r['code'] !== 0) fail('svn status failed: ' . trim($r['err']), 500);
+    if ($r['code'] !== 0) {
+        if ($soft) return null;
+        fail('svn status failed: ' . trim($r['err']), 500);
+    }
     $xml = simplexml_load_string($r['out']);
-    if ($xml === false) fail('Could not parse svn status output', 500);
+    if ($xml === false) {
+        if ($soft) return null;
+        fail('Could not parse svn status output', 500);
+    }
 
     // 'normal' (unchanged) is skipped unless the caller asked for unmodified files
     // (verbose mode); 'ignored' unless asked for; externals/none always.

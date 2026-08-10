@@ -81,6 +81,7 @@ function project_delete(string $id): void {
     foreach ([reviews_file($id), commits_file($id)] as $f) {
         if (is_file($f)) unlink($f);
     }
+    dirs_cache_clear($id);
 }
 
 // ----------------------------------------------------------- commit log cache
@@ -111,6 +112,43 @@ function commits_save(string $projectId, array $data): void {
     store_write(commits_file($projectId), $data);
 }
 
+// ------------------------------------------------------- directory-tree cache
+//
+// data/dirs/<projectId>[-i].json — the full working-copy directory list behind the
+// `dirs` endpoint. Rebuilding it means a recursive walk of the entire working copy
+// (measured at 4-5 s on larger trees), which is far too slow to sit in front of a
+// project open — especially under `php -S`, which serves one request at a time, so
+// a slow /dirs literally queues ahead of the status call.
+//
+// The list is therefore served stale-first: the cached copy comes back instantly,
+// and the client immediately re-requests with refresh=1 to rebuild in the
+// background. Directory structure changes rarely, so the stale window is harmless
+// and self-heals on every refresh.
+// { "when": "2026-06-11T12:00:00Z", "dirs": ["a", "a/b", ...] }
+
+function dirs_cache_file(string $projectId, bool $includeIgnored): string {
+    return DATA_DIR . '/dirs/' . preg_replace('/[^a-f0-9]/', '', $projectId)
+         . ($includeIgnored ? '-i' : '') . '.json';
+}
+
+/** Cached directory list, or null when nothing usable is stored. */
+function dirs_cache_load(string $projectId, bool $includeIgnored): ?array {
+    $data = store_read(dirs_cache_file($projectId, $includeIgnored), []);
+    if (!is_array($data['dirs'] ?? null)) return null;
+    return ['dirs' => $data['dirs'], 'when' => $data['when'] ?? null];
+}
+
+function dirs_cache_save(string $projectId, bool $includeIgnored, array $dirs): void {
+    store_write(dirs_cache_file($projectId, $includeIgnored), ['when' => gmdate('c'), 'dirs' => $dirs]);
+}
+
+function dirs_cache_clear(string $projectId): void {
+    foreach ([false, true] as $inc) {
+        $f = dirs_cache_file($projectId, $inc);
+        if (is_file($f)) @unlink($f);
+    }
+}
+
 // ---------------------------------------------------------------- reviews
 //
 // data/reviews/<projectId>.json:
@@ -118,8 +156,11 @@ function commits_save(string $projectId, array $data): void {
 //   "meta": { "lastPurge": "2026-06-11T12:00:00Z" },
 //   "entries": {
 //     "rel/path.php": { "status": "approved"|"rejected", "notes": "...",
-//                       "hash": "<md5|deleted>", "svnStatus": "modified",
-//                       "when": "2026-06-11T12:00:00Z" }
+//                       "hash": "<md5|deleted>", "size": 1234, "mtime": 1749648000,
+//                       "svnStatus": "modified", "when": "2026-06-11T12:00:00Z" }
+//
+// `size`/`mtime` are an optional fast path for the staleness check (see
+// review_entry_matches); `hash` stays the authority.
 //   }
 // }
 
@@ -148,6 +189,49 @@ function review_hash(string $absFile): string {
 }
 
 /**
+ * Content stamp stored on a review entry: the authoritative hash plus an optional
+ * size/mtime pair used to skip re-hashing on later staleness checks.
+ *
+ * The pair is recorded ONLY when the file's mtime is at least 2 s in the past.
+ * filemtime() has one-second resolution, so a file written in the same second as
+ * its review could otherwise change without changing the recorded mtime — and a
+ * missed change would silently leave a stale approval looking valid. Skipping the
+ * stamp for just-written files closes that window: any later write lands at a
+ * strictly greater second than the recorded one, so the fast path can only ever
+ * confirm a file that genuinely hasn't been touched.
+ */
+function review_stamp(string $absFile): array {
+    $stamp = ['hash' => review_hash($absFile)];
+    if (is_file($absFile)) {
+        $mtime = @filemtime($absFile);
+        $size = @filesize($absFile);
+        if ($mtime !== false && $size !== false && $mtime <= time() - 2) {
+            $stamp['size'] = $size;
+            $stamp['mtime'] = $mtime;
+        }
+    }
+    return $stamp;
+}
+
+/**
+ * Does the file still match the content it had when it was reviewed? Takes the
+ * size+mtime fast path when the entry carries one (see review_stamp), so a
+ * refresh over hundreds of approved files doesn't re-read them all from disk.
+ */
+function review_entry_matches(array $entry, string $absFile): bool {
+    $hash = $entry['hash'] ?? null;
+    if ($hash === null) return false;
+    if (!file_exists($absFile)) return $hash === 'deleted';
+    if (is_dir($absFile)) return $hash === 'dir';
+    if (isset($entry['size'], $entry['mtime'])
+        && (int)$entry['size'] === (int)@filesize($absFile)
+        && (int)$entry['mtime'] === (int)@filemtime($absFile)) {
+        return true;
+    }
+    return $hash === review_hash($absFile);
+}
+
+/**
  * Purge review entries that are stale (file content changed since review)
  * or no longer needed (path is no longer SVN-pending). $pending is a map of
  * relpath => svn status for everything currently pending.
@@ -160,7 +244,7 @@ function reviews_purge(string $projectId, string $projectPath, array $pending): 
         $drop = false;
         if (!isset($pending[$rel])) {
             $drop = true; // committed, reverted, or otherwise no longer pending
-        } elseif ($entry['hash'] !== review_hash($projectPath . '/' . $rel)) {
+        } elseif (!review_entry_matches($entry, $projectPath . '/' . $rel)) {
             $drop = true; // file changed since it was reviewed
         }
         if ($drop) { unset($data['entries'][$rel]); $pruned++; }
