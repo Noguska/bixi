@@ -14,8 +14,9 @@ require_once __DIR__ . '/desktop.php';   // os_family() (for the device-key loca
  *   - KEK:      HKDF( KDF(masterpw, salt) , salt=device.key ). KDF is Argon2id when
  *               ext-sodium is present, else PBKDF2-SHA256(600k). The device key is the
  *               pepper, so a stolen data/ alone is not offline-brute-forceable.
- *   - Device key: 32 random bytes stored OUTSIDE the webroot (per-OS app-data dir),
- *               never in data/, never sent to the browser.
+ *   - Device key: 32 random bytes stored OUTSIDE the webroot (per-OS app-data dir —
+ *               machine-wide on Windows, see device_key_path()), never in data/, never
+ *               sent to the browser. Back it up: losing it orphans every credential.
  *
  * Everything that goes into JSON is base64; raw key material never leaves PHP memory
  * except wrapped (encrypted) or as the browser-held session key K.
@@ -32,6 +33,13 @@ const CRYPTO_PBKDF2_ITERS = 600000;
 /**
  * Absolute path to the machine-bound device key, OUTSIDE the served tree.
  * Override with the SVNREVIEW_DEVICE_KEY env var (full path to the key file).
+ *
+ * On Windows the key lives under %PROGRAMDATA%, not a per-user %LOCALAPPDATA%. When the
+ * app is served by a *service* (Apache as LocalSystem, say) LOCALAPPDATA resolves inside
+ * the service account's profile — and Windows servicing rebuilds that profile, silently
+ * destroying the pepper and orphaning every stored credential. ProgramData is machine-wide,
+ * survives updates, and resolves the same whether the app is served by a service or by
+ * `run.cmd` in the user's own session. See device_key_legacy_paths() for the old locations.
  */
 function device_key_path(): string {
     $override = getenv('SVNREVIEW_DEVICE_KEY');
@@ -39,8 +47,7 @@ function device_key_path(): string {
 
     switch (os_family()) {
         case 'windows':
-            $base = getenv('LOCALAPPDATA') ?: getenv('APPDATA')
-                 ?: ((getenv('USERPROFILE') ?: 'C:') . '\\AppData\\Local');
+            $base = getenv('PROGRAMDATA') ?: getenv('ALLUSERSPROFILE') ?: 'C:\\ProgramData';
             return rtrim($base, "\\/") . '\\svnreview\\device.key';
         case 'mac':
             $home = getenv('HOME') ?: sys_get_temp_dir();
@@ -52,35 +59,104 @@ function device_key_path(): string {
 }
 
 /**
- * Load the 32-byte device key, creating it on first use. Throws on a present-but-
- * corrupt key (wrong length) rather than overwriting it — overwriting would orphan
- * every credential already encrypted under the old key.
+ * Key locations used by earlier builds (Windows per-user app-data), most likely first.
+ * An install set up under one of these must keep working, so device_key() looks here
+ * before concluding the pepper is gone — and carries the first hit forward.
  */
-function device_key(): string {
+function device_key_legacy_paths(): array {
+    if (os_family() !== 'windows') return [];
+
+    $paths = [];
+    foreach (['LOCALAPPDATA', 'APPDATA'] as $var) {
+        $base = getenv($var);
+        if (is_string($base) && $base !== '') $paths[] = rtrim($base, "\\/") . '\\svnreview\\device.key';
+    }
+    $home = getenv('USERPROFILE');
+    $paths[] = rtrim((is_string($home) && $home !== '') ? $home : 'C:', "\\/")
+             . '\\AppData\\Local\\svnreview\\device.key';
+
+    return array_values(array_unique(array_diff($paths, [device_key_path()])));
+}
+
+/** Read and validate a key file. Throws on unreadable/corrupt rather than papering over it. */
+function device_key_read(string $path): string {
+    $raw = @file_get_contents($path);
+    if ($raw === false) fail('Cannot read the device key at ' . $path, 500);
+    if (strlen($raw) !== CRYPTO_KEY_LEN) {
+        fail('Device key at ' . $path . ' is corrupt (expected ' . CRYPTO_KEY_LEN
+           . ' bytes, got ' . strlen($raw) . '). Restore the backup or reset the master password.', 500);
+    }
+    return $raw;
+}
+
+/**
+ * Write $key to $path (temp file + rename, so a concurrent reader never sees a partial
+ * key), then read it back to prove it landed intact. Best-effort: returns false instead
+ * of throwing, because every caller already holds the key in memory and can carry on.
+ */
+function device_key_write(string $path, string $key): bool {
+    $dir = dirname($path);
+    if (!is_dir($dir) && !@mkdir($dir, 0700, true) && !is_dir($dir)) return false;
+
+    $tmp = $path . '.' . bin2hex(random_bytes(6)) . '.tmp';
+    if (@file_put_contents($tmp, $key, LOCK_EX) !== strlen($key) || !@rename($tmp, $path)) {
+        @unlink($tmp);
+        return false;
+    }
+    @chmod($path, 0600);                       // no-op on Windows, harmless
+
+    if (@file_get_contents($path) !== $key) {  // never leave a bad key behind
+        @unlink($path);
+        return false;
+    }
+    return true;
+}
+
+/** True when data/ holds a credential encrypted under the pepper (so minting a fresh one would orphan it). */
+function device_key_has_encrypted_state(): bool {
+    $auth = DATA_DIR . '/auth.json';
+    if (!is_file($auth)) return false;
+    $d = json_decode((string) @file_get_contents($auth), true);
+    return is_array($d) && isset($d['secret']) && $d['secret'] !== '';
+}
+
+/**
+ * Load the 32-byte device key.
+ *
+ * Minting a *new* key when one is merely missing is the dangerous case: the pepper feeds
+ * both the verifier and the KEK, so a fresh one makes the correct master password read as
+ * wrong and the stored credential undecryptable — indistinguishable, from the UI, from a
+ * typo. So we only create a key when nothing is encrypted under the old one, or when the
+ * caller is about to (re)encrypt everything anyway ($mint, i.e. master_setup()).
+ */
+function device_key(bool $mint = false): string {
     static $cache = null;
     if ($cache !== null) return $cache;
 
     $path = device_key_path();
-    if (is_file($path)) {
-        $raw = @file_get_contents($path);
-        if ($raw === false) fail('Cannot read the device key at ' . $path, 500);
-        if (strlen($raw) !== CRYPTO_KEY_LEN) {
-            fail('Device key at ' . $path . ' is corrupt (expected ' . CRYPTO_KEY_LEN
-               . ' bytes, got ' . strlen($raw) . '). Restore the backup or reset the master password.', 500);
-        }
-        return $cache = $raw;
+    if (is_file($path)) return $cache = device_key_read($path);
+
+    // Not at the current path — an older build may have put it elsewhere. Carry it forward
+    // (copy, never move: the original stays as a fallback if the new write is lost).
+    foreach (device_key_legacy_paths() as $old) {
+        if (!is_file($old)) continue;
+        $key = device_key_read($old);
+        device_key_write($path, $key);
+        return $cache = $key;
     }
 
-    $dir = dirname($path);
-    if (!is_dir($dir) && !@mkdir($dir, 0700, true) && !is_dir($dir)) {
-        fail('Cannot create the device-key directory: ' . $dir, 500);
+    if (!$mint && device_key_has_encrypted_state()) {
+        fail('The device key is missing, so the stored SVN credential cannot be decrypted — '
+           . 'the master password will be rejected no matter what you type. Expected it at '
+           . $path . '. If you have a backup of that file, restore it and reload. Otherwise '
+           . 'reset the credential and set it up again. (On Windows this happens when the app '
+           . 'is served by a service, e.g. Apache as LocalSystem, and a Windows update rebuilds '
+           . 'the service account profile — set the SVNREVIEW_DEVICE_KEY environment variable to '
+           . 'a path outside that profile to stop it recurring.)', 500);
     }
+
     $key = random_bytes(CRYPTO_KEY_LEN);
-    // Write atomically-ish, then tighten perms (no-op on Windows, harmless).
-    if (@file_put_contents($path, $key, LOCK_EX) === false) {
-        fail('Cannot write the device key to ' . $path, 500);
-    }
-    @chmod($path, 0600);
+    if (!device_key_write($path, $key)) fail('Cannot write the device key to ' . $path, 500);
     return $cache = $key;
 }
 

@@ -61,7 +61,8 @@ function master_setup(string $masterpw, string $username, string $svnpw): void {
     if ($username === '') fail('SVN username is required');
     if ($svnpw === '')   fail('SVN password is required');
 
-    device_key();                              // ensure the pepper exists before we depend on it
+    device_key(true);                          // ensure the pepper exists — minting one here is safe,
+                                               // this call re-encrypts everything under it anyway
     $params = crypto_kdf_default_params();
     $salt   = crypto_salt();
     $kek    = crypto_kek($masterpw, $salt, $params);
@@ -215,8 +216,13 @@ function master_reset(): array {
 
     if (is_file(master_throttle_file()) && @unlink(master_throttle_file())) $removed[] = 'throttle state';
 
-    $dk = device_key_path();
-    if (is_file($dk) && @unlink($dk)) $removed[] = 'device key (pepper)';
+    // Every location, not just the current one: a key left behind by an older build would
+    // otherwise be carried forward by device_key() and resurrect the pepper we just dropped.
+    $keys = 0;
+    foreach (array_merge([device_key_path()], device_key_legacy_paths()) as $dk) {
+        if (is_file($dk) && @unlink($dk)) $keys++;
+    }
+    if ($keys) $removed[] = 'device key (pepper)' . ($keys > 1 ? ' ×' . $keys : '');
 
     return ['removed' => $removed];
 }
