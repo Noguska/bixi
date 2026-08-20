@@ -221,8 +221,7 @@ switch ($action) {
         $pre = svn_url_info($url);
         if ($pre['code'] !== 0) {
             $err = trim($pre['err']);
-            $isAuth = stripos($err, 'E170001') !== false || stripos($err, 'E215004') !== false
-                   || stripos($err, 'authoriz') !== false || stripos($err, 'authentic') !== false;
+            $isAuth = svn_is_auth_error($err);
             if ($isAuth && !$session['ok']) {
                 json_out(['ok' => false, 'needMaster' => true,
                           'configured' => master_is_configured(), 'reason' => $session['reason']]);

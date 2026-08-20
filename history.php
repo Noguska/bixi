@@ -109,6 +109,7 @@ svn_preflight_gate();   // missing / too-old svn → renders the setup page and 
 </div>
 <div id="list"><div class="msg">Loading history…</div></div>
 
+<script src="assets/session.js?v=<?= @filemtime(__DIR__ . '/assets/session.js') ?>"></script>
 <script>
 'use strict';
 const qs = new URLSearchParams(location.search);
@@ -123,10 +124,15 @@ const $ = (s, el = document) => el.querySelector(s);
 const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
 async function api(action, params = {}) {
+  // Attach the unlock token+key so the server can resolve the SVN credential: `svn log`
+  // and `svn diff -c` are network ops, and against an authenticated repo they fail
+  // without it. See assets/session.js for how this window gets a session at all.
+  const sess = masterSession();
+  const body = sess ? { ...params, mtoken: sess.token, mkey: sess.key } : params;
   const res = await fetch('api.php?action=' + encodeURIComponent(action), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(params),
+    body: JSON.stringify(body),
   });
   const data = await res.json().catch(() => ({ ok: false, error: 'Bad response' }));
   if (!data.ok) throw new Error(data.error || 'Request failed');
@@ -155,7 +161,7 @@ function render() {
     + (lastBatch >= limit ? '<button class="loadmore">Load older revisions…</button>' : '');
 
   list.onclick = ev => {
-    const more = ev.target.closest('.loadmore');
+    const more = ev.target.closest('.loadmore:not(.retry)');
     if (more) { more.disabled = true; loadMore(); return; }
     const fh = ev.target.closest('.dfile');
     if (fh) { fh.parentElement.classList.toggle('open'); return; }
@@ -363,11 +369,23 @@ async function loadMore() {
     }
     render();
   } catch (err) {
-    $('#list').innerHTML = `<div class="msg">⚠ ${esc(err.message)}</div>`;
+    loadFailed = true;
+    $('#list').innerHTML = `<div class="msg">⚠ ${esc(err.message)}` +
+      `<div><button class="loadmore retry">Retry</button></div></div>`;
+    $('#list .retry').onclick = retry;
   }
 }
 
-loadMore();
+let loadFailed = false;
+function retry() { loadFailed = false; $('#list').innerHTML = '<div class="msg">Loading history…</div>'; loadMore(); }
+
+// Unlocking happens in the main window; if it happens (or is shared with us) after we
+// gave up, load again rather than leaving a stale credentials error on screen.
+onMasterSessionChange = s => { if (s && loadFailed) retry(); };
+
+// A window opened from a bookmark or a typed URL starts with no session — give the
+// other open windows a moment to hand us theirs before the first request.
+waitForMasterSession().then(loadMore);
 </script>
 </body>
 </html>

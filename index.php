@@ -16,6 +16,7 @@ svn_preflight_gate();   // missing / too-old svn → renders the setup page and 
 <div id="app"></div>
 <div id="statusbar" class="statusbar" aria-live="polite"></div>
 <script src="assets/vendor/highlight.min.js"></script>
+<script src="assets/session.js?v=<?= @filemtime(__DIR__ . '/assets/session.js') ?>"></script>
 <script src="assets/app.js?v=<?= @filemtime(__DIR__ . '/assets/app.js') ?>"></script>
 </body>
 </html>

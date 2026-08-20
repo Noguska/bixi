@@ -176,6 +176,26 @@ function svn_run(array $args, string $cwd, int $timeoutSec = 0): array {
     return svn_exec($cmd, $cwd, $stdin, $timeoutSec);
 }
 
+/** True when svn's stderr says the operation failed for authentication reasons. */
+function svn_is_auth_error(string $err): bool {
+    return stripos($err, 'E170001') !== false || stripos($err, 'E215004') !== false
+        || stripos($err, 'authoriz') !== false || stripos($err, 'authentic') !== false;
+}
+
+/**
+ * fail() for an svn op that had to contact the server. A locked session sends no
+ * password, so an authenticated repo answers "No more credentials" — say that plainly
+ * instead of passing svn's wording through as if the credential were wrong.
+ */
+function svn_fail_net(string $what, array $r): never {
+    $err = trim($r['err']);
+    if (svn_is_auth_error($err) && auth_session_password() === null) {
+        fail($what . ': the SVN credential is locked. Unlock Bixi in the main window'
+            . ' (the padlock, top right), then try again.', 401);
+    }
+    fail($what . ($err !== '' ? ': ' . $err : ' (svn exited with code ' . $r['code'] . ')'), 500);
+}
+
 /**
  * Verify a username/password against a repository URL (a real network round-trip).
  * The password is fed via stdin, never the command line.
@@ -191,9 +211,7 @@ function svn_check_auth(string $username, string $password, string $url): array 
     if ($r['timeout'] ?? false) return ['ok' => false, 'error' => 'Could not reach the repository (timed out after 20s) — VPN / network down?'];
     if ($r['code'] === 0) return ['ok' => true, 'error' => ''];
     $err = trim($r['err']);
-    if (stripos($err, 'E170001') !== false
-        || stripos($err, 'authoriz') !== false
-        || stripos($err, 'authentic') !== false) {
+    if (svn_is_auth_error($err)) {
         return ['ok' => false, 'error' => 'SVN authentication failed — check the username and password.'];
     }
     return ['ok' => false, 'error' => 'Could not verify credentials: ' . ($err !== '' ? $err : 'svn exited with code ' . $r['code'])];
@@ -471,7 +489,7 @@ function wc_dirs(string $path, bool $includeIgnored = false): array {
  */
 function svn_log(string $projectPath, int $limit): array {
     $r = svn_run(['log', '--xml', '-q', '-l', (string)$limit, '.'], $projectPath);
-    if ($r['code'] !== 0) fail('svn log failed: ' . trim($r['err']), 500);
+    if ($r['code'] !== 0) svn_fail_net('svn log failed', $r);
     $xml = simplexml_load_string($r['out']);
     if ($xml === false) fail('Could not parse svn log output', 500);
     $out = [];
@@ -496,7 +514,7 @@ function svn_log_path(string $projectPath, string $target, int $limit, ?int $bef
     $args[] = '--';
     $args[] = $target === '' ? '.' : $target;
     $r = svn_run($args, $projectPath);
-    if ($r['code'] !== 0) fail('svn log failed: ' . trim($r['err']), 500);
+    if ($r['code'] !== 0) svn_fail_net('svn log failed', $r);
     return parse_log_xml($r['out']);
 }
 
@@ -523,7 +541,7 @@ function parse_log_xml(string $xmlText): array {
  */
 function svn_diff_rev(string $projectPath, string $target, int $rev): array {
     $r = svn_run(['diff', '-c', (string)$rev, '--internal-diff', '--', $target === '' ? '.' : $target], $projectPath);
-    if ($r['code'] !== 0) fail('svn diff failed: ' . trim($r['err']), 500);
+    if ($r['code'] !== 0) svn_fail_net('svn diff failed', $r);
 
     $files = [];
     $cur = null;
@@ -923,7 +941,7 @@ function svn_log_url(string $projectPath, string $url, int $limit, ?int $before 
     $args[] = '--';
     $args[] = $url;
     $r = svn_run($args, $projectPath);
-    if ($r['code'] !== 0) fail('svn log failed: ' . trim($r['err']), 500);
+    if ($r['code'] !== 0) svn_fail_net('svn log failed', $r);
     return parse_log_xml($r['out']);
 }
 
@@ -936,7 +954,7 @@ function svn_log_url(string $projectPath, string $url, int $limit, ?int $before 
 function svn_merge_eligible(string $projectPath, string $sourceUrl, string $target): array {
     $tgt = $target === '' ? '.' : $target;
     $r = svn_run(['mergeinfo', '--show-revs', 'eligible', '--', $sourceUrl, $tgt], $projectPath);
-    if ($r['code'] !== 0) fail('svn mergeinfo failed: ' . trim($r['err']), 500);
+    if ($r['code'] !== 0) svn_fail_net('svn mergeinfo failed', $r);
 
     $revs = [];
     foreach (preg_split('/\r\n|\r|\n/', trim($r['out'])) as $line) {
@@ -948,7 +966,7 @@ function svn_merge_eligible(string $projectPath, string $sourceUrl, string $targ
     sort($revs);
     $lo = $revs[0]; $hi = end($revs);
     $log = svn_run(['log', '--xml', '-r', "$hi:$lo", '--', $sourceUrl], $projectPath);
-    if ($log['code'] !== 0) fail('svn log failed: ' . trim($log['err']), 500);
+    if ($log['code'] !== 0) svn_fail_net('svn log failed', $log);
     $eligible = array_flip($revs);
     return array_values(array_filter(
         parse_log_xml($log['out']),

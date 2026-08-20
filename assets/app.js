@@ -829,21 +829,14 @@ async function updateAllProjects() {
 // ------------------------------------------------ master password / SVN account
 //
 // The SVN password is encrypted at rest under a master password (see lib/master.php).
-// Unlocking once per browser session yields a {token, key} we keep in sessionStorage;
-// api() attaches it so the server can resolve the credential for commit. The master
-// password and SVN password are never held in JS beyond the moment they're submitted.
+// Unlocking once per browser session yields a {token, key}; masterSession() /
+// setMasterSession() (assets/session.js, shared with the history window) hold it in
+// sessionStorage and keep the other open windows in step. api() attaches it so the
+// server can resolve the credential. The master password and SVN password are never
+// held in JS beyond the moment they're submitted.
 
-const MASTER_SS_KEY = 'svnreview:master';
-function masterSession() {
-  try {
-    const s = JSON.parse(sessionStorage.getItem(MASTER_SS_KEY) || 'null');
-    return (s && s.token && s.key) ? s : null;
-  } catch { return null; }
-}
-function setMasterSession(s) {
-  try { s ? sessionStorage.setItem(MASTER_SS_KEY, JSON.stringify(s)) : sessionStorage.removeItem(MASTER_SS_KEY); }
-  catch {}
-}
+// A lock/unlock in another window applies here too — repaint the padlock to match.
+onMasterSessionChange = () => { loadAuth().then(renderAuthArea).catch(() => {}); };
 
 // Which modal to show when an action needs an unlock: set up first if unconfigured.
 function promptMasterGate({ configured }) {
