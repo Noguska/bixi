@@ -225,15 +225,30 @@ function svn_is_auth_error(string $err): bool {
 
 /**
  * fail() for an svn op that had to contact the server. A locked session sends no
- * password, so an authenticated repo answers "No more credentials" — say that plainly
- * instead of passing svn's wording through as if the credential were wrong.
+ * password, so an authenticated repo answers "No more credentials" — which is a state
+ * the user can fix, not a broken credential. Every network svn call funnels through
+ * here so that state comes back as needMaster (prompt + retry) rather than as svn's
+ * own wording passed through as if the password were wrong.
  */
 function svn_fail_net(string $what, array $r): never {
     $err = trim($r['err']);
     if (svn_is_auth_error($err) && auth_session_password() === null) {
-        fail($what . ': the SVN credential is locked. Unlock Bixi in the main window'
-            . ' (the padlock, top right), then try again.', 401);
+        // The credential is stored, this request just had no unlocked session to decrypt
+        // it. Answer the way `commit` does: needMaster tells the client to prompt for the
+        // master password and retry, so an update or a merge unlocks in place instead of
+        // dead-ending on an error the user can't act on from where they are. `error` is
+        // still filled in for clients without that handler (the history window).
+        json_out([
+            'ok' => false,
+            'needMaster' => true,
+            'configured' => !function_exists('master_is_configured') || master_is_configured(),
+            'reason' => 'no_session',
+            'error' => $what . ': the SVN credential is locked. Unlock Bixi in the main window'
+                     . ' (the padlock, top right), then try again.',
+        ], 200);
     }
+    // svn merge reports some failures on stdout with an empty stderr — don't drop those.
+    if ($err === '') $err = trim((string)($r['out'] ?? ''));
     fail($what . ($err !== '' ? ': ' . $err : ' (svn exited with code ' . $r['code'] . ')'), 500);
 }
 
@@ -311,7 +326,7 @@ function svn_checkout(string $url, string $dest, ?int $rev, string $depth): arra
 function svn_remote_revision(string $path): ?int {
     $r = svn_run(['info', '-r', 'HEAD', '--xml', '.'], $path, 15);
     if ($r['timeout'] ?? false) fail('Timed out contacting the repository (15s) — VPN / network down?', 504);
-    if ($r['code'] !== 0) fail('svn info -r HEAD failed: ' . trim($r['err']), 500);
+    if ($r['code'] !== 0) svn_fail_net('svn info -r HEAD failed', $r);
     $xml = simplexml_load_string($r['out']);
     if ($xml === false || !isset($xml->entry)) return null;
     $rev = (string)$xml->entry['revision'];
@@ -820,7 +835,7 @@ function parse_unified_diff(string $diff): array {
  */
 function svn_update(string $projectPath, string $target): string {
     $r = svn_run(['update', '--accept', 'postpone', '--', $target], $projectPath);
-    if ($r['code'] !== 0) fail('svn update failed: ' . trim($r['err']), 500);
+    if ($r['code'] !== 0) svn_fail_net('svn update failed', $r);
     return trim($r['out']);
 }
 
@@ -1091,7 +1106,7 @@ function svn_merge_preview(string $mode, string $source, array $revs, string $ta
                            string $projectPath): array {
     $args = merge_build_args($mode, $source, $revs, $target, $accept, $depth, $recordOnly, true);
     $r = svn_run($args, $projectPath);
-    if ($r['code'] !== 0) fail('svn merge --dry-run failed: ' . trim($r['err'] !== '' ? $r['err'] : $r['out']), 500);
+    if ($r['code'] !== 0) svn_fail_net('svn merge --dry-run failed', $r);
     return parse_merge_output($r['out']);
 }
 
@@ -1104,7 +1119,7 @@ function svn_merge_apply(string $mode, string $source, array $revs, string $targ
                          string $projectPath): array {
     $args = merge_build_args($mode, $source, $revs, $target, $accept, $depth, $recordOnly, false);
     $r = svn_run($args, $projectPath);
-    if ($r['code'] !== 0) fail('svn merge failed: ' . trim($r['err'] !== '' ? $r['err'] : $r['out']), 500);
+    if ($r['code'] !== 0) svn_fail_net('svn merge failed', $r);
     return parse_merge_output($r['out']);
 }
 

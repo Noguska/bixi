@@ -113,6 +113,12 @@ function reportQueueWait(action, roundTripMs, serverMs, concurrent) {
     + (others.length ? ` behind: ${[...new Set(others)].join(', ')}` : ' (nothing else in flight from this window)'));
 }
 
+// Background pollers: they run on their own schedule, not because the user asked for
+// anything, so a locked credential must not throw a master-password modal in the user's
+// face on app open. They fail instead, and the UI they feed offers the unlock (see
+// checkProjectUpdateNow). Every other action is user-initiated and prompts.
+const NO_PROMPT_ACTIONS = new Set(['update_check', 'commit_stats', 'pending_counts']);
+
 async function api(action, params = {}, opts = {}) {
   const ctrl = ABORTABLE_ACTIONS.has(action) ? new AbortController() : null;
   const startedAt = performance.now();
@@ -151,6 +157,11 @@ async function api(action, params = {}, opts = {}) {
 
     // Server says this action needs an unlocked session: prompt (unlock, or first-time
     // setup), then retry the original request exactly once — transparent to callers.
+    if (data && data.ok === false && data.needMaster && NO_PROMPT_ACTIONS.has(action)) {
+      const err = new Error(data.error || 'The SVN credential is locked.');
+      err.needMaster = true;                // the caller decides how to offer the unlock
+      throw err;
+    }
     if (data && data.ok === false && data.needMaster && !opts.retried) {
       popOp(opId);                          // stop showing this op while the modal is up
       if (sess) setMasterSession(null);     // our session was missing/expired
@@ -492,6 +503,8 @@ function renderDashboard(app) {
   list.onclick = e => {
     const upd = e.target.closest('[data-update-btn]');
     if (upd) { e.stopPropagation(); runProjectUpdate(upd.dataset.updateBtn); return; }
+    const unlock = e.target.closest('[data-unlock-btn]');
+    if (unlock) { e.stopPropagation(); unlockFromCard(); return; }
     const del = e.target.closest('[data-del]');
     const edit = e.target.closest('[data-edit]');
     if (del) {
@@ -817,11 +830,30 @@ async function checkProjectUpdateNow(id) {   // never rejects, so the queue can'
       localRevision: d.localRevision, headRevision: d.headRevision, updateAvailable: d.updateAvailable,
     });
   } catch (err) {
+    // Locked credential: the check can't run, but that's a state the user can clear from
+    // right here. An enabled Unlock beats a disabled "Check failed" they can't act on.
+    if (err.needMaster) {
+      setProjectUpdateSlot(id,
+        `<button class="btn sm primary" data-unlock-btn="${id}" `
+        + `title="Checking the repository needs the SVN credential — unlock to run it">`
+        + `${icon('lock')} Unlock to check</button>`);
+      return;
+    }
     const unreachable = /timed out|unreachable/i.test(err.message);
     if (unreachable && host) unreachableHosts.add(host);
     setProjectUpdateSlot(id,
       `<button class="btn sm" disabled title="${esc(err.message)}">${unreachable ? 'Unreachable' : 'Check failed'}</button>`);
   }
+}
+
+// The card's own unlock: once the session exists every other card's check can run too,
+// so repaint the whole dashboard rather than just this one.
+async function unlockFromCard() {
+  const ok = await promptMasterGate({ configured: !!(state.auth && state.auth.configured) });
+  if (!ok) return;
+  await loadAuth();
+  renderAuthArea();
+  if (state.view === 'dashboard') refreshDashboardCards();
 }
 
 // Run `svn update` for one project (user-triggered), then re-check.
@@ -1811,10 +1843,25 @@ function confirmBatchDelete(files) {
   $('#bdel-forever', overlay).onclick = () => run('forever');
 }
 
-function openHistory(relPath, projId = state.project.id) {
+// `svn log` is a network op, so a history window opened while the credential is locked
+// can only render "the SVN credential is locked" — it has no unlock UI of its own. Ask
+// for the master password here, on the click, and open the window already unlocked.
+// The modal's own click keeps the user activation alive, so window.open still counts as
+// gesture-initiated; if a pop-up blocker disagrees, say so instead of doing nothing.
+async function openHistory(relPath, projId = state.project.id) {
+  // Re-check server-side: the unlock session idles out after 30 min, so a cached
+  // `unlocked: true` is exactly the case that produced the error window.
+  await loadAuth();
+  renderAuthArea();
+  if (state.auth && state.auth.configured && !state.auth.unlocked) {
+    const ok = await openMasterUnlockModal();
+    if (!ok) return;                       // cancelled — don't open a window that can't load
+    await loadAuth(); renderAuthArea();
+  }
   const url = 'history.php?id=' + encodeURIComponent(projId)
             + '&path=' + encodeURIComponent(relPath);
-  window.open(url, '', 'width=1050,height=780,resizable=yes,scrollbars=yes');
+  const win = window.open(url, '', 'width=1050,height=780,resizable=yes,scrollbars=yes');
+  if (!win) toast('Your browser blocked the history window — allow pop-ups for this site.', 'err');
 }
 
 async function extDiff(relPath, label) {
