@@ -99,8 +99,23 @@ const ABORTABLE_ACTIONS = new Set([
   'master_status', 'settings_get',
 ]);
 
+// The app is normally served by PHP's built-in server, which handles one request at a
+// time (run.cmd), so a request can sit in the accept queue for as long as whatever is
+// ahead of it takes — and it looks identical to a slow endpoint from the UI. Every
+// response carries the server-side cost as `ms`, so the gap between that and the
+// round-trip is queue wait. Name it, and name what was in flight alongside it.
+function reportQueueWait(action, roundTripMs, serverMs, concurrent) {
+  const wait = roundTripMs - serverMs;
+  if (!(wait > 2000)) return;
+  const others = concurrent.filter(l => l !== opLabel(action));
+  console.warn(`[bixi] ${action}: ${Math.round(roundTripMs)}ms round-trip, `
+    + `${Math.round(serverMs)}ms on the server — ${Math.round(wait)}ms waiting`
+    + (others.length ? ` behind: ${[...new Set(others)].join(', ')}` : ' (nothing else in flight from this window)'));
+}
+
 async function api(action, params = {}, opts = {}) {
   const ctrl = ABORTABLE_ACTIONS.has(action) ? new AbortController() : null;
+  const startedAt = performance.now();
   let timedOut = false;
   const timer = (ctrl && opts.timeoutMs)
     ? setTimeout(() => { timedOut = true; ctrl.abort(); }, opts.timeoutMs) : null;
@@ -129,6 +144,10 @@ async function api(action, params = {}, opts = {}) {
       throw err;
     }
     const data = await res.json().catch(() => ({ ok: false, error: 'Bad response' }));
+    if (data && typeof data.ms === 'number') {
+      reportQueueWait(action, performance.now() - startedAt, data.ms,
+                      [...state.activeOps.values()].map(o => o.label));
+    }
 
     // Server says this action needs an unlocked session: prompt (unlock, or first-time
     // setup), then retry the original request exactly once — transparent to callers.
@@ -704,8 +723,9 @@ async function refreshDashboardCards() {
     paintProjectCount(p.id, s);
     paintProjectUpdate(p.id, s, { stale: true, when: s.when });
   }
-  // 2. Local, one request, no network: every card's pending count.
-  await loadPendingCounts();
+  // 2. Local, one request, no network: every card's pending count, served from the
+  //    server-side cache. Anything it reports stale is recounted in step 4.
+  const stale = await loadPendingCounts();
   if (pass !== dashPass || state.view !== 'dashboard') return;
 
   // 3. Remote HEAD checks, one at a time. A card already showing a remembered
@@ -716,16 +736,29 @@ async function refreshDashboardCards() {
     else if (!updateCheckPending(p.id)) checkProjectUpdate(p.id, { spinner: !saved[p.id] });
   }
   pumpUpdateChecks();
+
+  // 4. Recount whatever the cache served stale, in the background. The card keeps
+  //    showing the cached number until the fresh one lands, so a working copy that
+  //    takes 10 s to walk never leaves a card blank or the dashboard waiting.
+  if (stale.length) loadPendingCounts(stale, { refresh: true });
 }
 
-async function loadPendingCounts(ids = null) {
+// Returns the ids whose count came back from a stale cache entry — i.e. the ones
+// worth recounting. `refresh` forces a real `svn status` for the ids given.
+async function loadPendingCounts(ids = null, { refresh = false } = {}) {
   try {
-    const d = await api('pending_counts', ids ? { ids } : {});
+    const params = {};
+    if (ids) params.ids = ids;
+    if (refresh) params.refresh = 1;
+    const d = await api('pending_counts', params);
+    const stale = [];
     for (const [id, c] of Object.entries(d.counts || {})) {
       paintProjectCount(id, c);
       if (typeof c.pendingCount === 'number') dashStoreSave(id, { pendingCount: c.pendingCount });
+      if (c.stale) stale.push(id);
     }
-  } catch { /* counts stay as restored/blank; the cards are still usable */ }
+    return stale;
+  } catch { return []; /* counts stay as restored/blank; the cards are still usable */ }
 }
 
 // True if a fresh result for this project is already on its way (queued or in
@@ -744,7 +777,7 @@ function checkProjectUpdate(id, { spinner = true } = {}) {
 
 // Re-read both halves of one card: the local pending count and the remote HEAD.
 async function recheckProject(id) {
-  await loadPendingCounts([id]);
+  await loadPendingCounts([id], { refresh: true });
   await checkProjectUpdate(id);
 }
 
@@ -1209,7 +1242,7 @@ async function loadCommitStats() {
   const projectId = state.project?.id;
   if (!projectId) return;
   try {
-    const data = await api('commit_stats', { id: projectId });
+    const data = await api('commit_stats', { id: projectId }, { timeoutMs: 20000 });
     if (token !== statsToken || state.project?.id !== projectId) return;   // superseded
     state.commitStats = data.commitStats ?? null;
     const slot = $('#perfbar-slot');

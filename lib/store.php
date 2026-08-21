@@ -78,7 +78,7 @@ function project_save(array $project): array {
 function project_delete(string $id): void {
     $projects = array_values(array_filter(projects_all(), fn($p) => $p['id'] !== $id));
     store_write(projects_file(), $projects);
-    foreach ([reviews_file($id), commits_file($id)] as $f) {
+    foreach ([reviews_file($id), commits_file($id), counts_cache_file($id)] as $f) {
         if (is_file($f)) unlink($f);
     }
     dirs_cache_clear($id);
@@ -147,6 +147,45 @@ function dirs_cache_clear(string $projectId): void {
         $f = dirs_cache_file($projectId, $inc);
         if (is_file($f)) @unlink($f);
     }
+}
+
+// -------------------------------------------------------- pending-count cache
+//
+// data/counts/<projectId>.json — the pending-change count on a dashboard card.
+// Producing one means a full `svn status` for that working copy (measured at ~10 s
+// on a 12k-file tree, and far worse while a pile of unversioned files is sitting in
+// it), and the dashboard asks for EVERY registered project at once — so bouncing out
+// of a project view and back used to re-walk every working copy from scratch.
+//
+// Served like the directory cache: the stored count comes back instantly and the
+// client re-requests with refresh=1 to recount in the background — but only for
+// projects whose stored count has gone stale, so moving between the dashboard and a
+// project doesn't recount continuously. The project view refreshes the count for
+// free (see the `status` endpoint), which is what keeps it honest after a commit.
+// { "when": "2026-06-11T12:00:00Z", "count": 42 }
+
+/** How long a stored count is served without a background recount. */
+const COUNT_CACHE_TTL = 30;
+
+function counts_cache_file(string $projectId): string {
+    return DATA_DIR . '/counts/' . preg_replace('/[^a-f0-9]/', '', $projectId) . '.json';
+}
+
+/** ['count' => int, 'when' => string|null, 'stale' => bool], or null if nothing stored. */
+function counts_cache_load(string $projectId): ?array {
+    $data = store_read(counts_cache_file($projectId), []);
+    if (!isset($data['count']) || !is_int($data['count'])) return null;
+    $when = is_string($data['when'] ?? null) ? $data['when'] : null;
+    $at = $when !== null ? strtotime($when) : false;
+    return [
+        'count' => $data['count'],
+        'when'  => $when,
+        'stale' => $at === false || (time() - $at) >= COUNT_CACHE_TTL,
+    ];
+}
+
+function counts_cache_save(string $projectId, int $count): void {
+    store_write(counts_cache_file($projectId), ['when' => gmdate('c'), 'count' => $count]);
 }
 
 // ---------------------------------------------------------------- reviews

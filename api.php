@@ -267,6 +267,14 @@ switch ($action) {
             $f['review'] = $entry ? $entry['status'] : null;
             $f['notes'] = $entry['notes'] ?? null;
         }
+        unset($f);
+
+        // Same list the dashboard card counts, already paid for — so opening a project,
+        // or refreshing after a commit, keeps that card's cached count honest without
+        // a second `svn status`. Only the default view matches what the card counts.
+        if (empty(req()['includeIgnored']) && empty(req()['includeUnmodified'])) {
+            counts_cache_save($project['id'], count($files));
+        }
 
         json_out([
             'ok' => true,
@@ -413,8 +421,13 @@ switch ($action) {
         // the checks run one at a time, behind every earlier project's too. Split
         // out, the whole dashboard fills in with counts before any network call
         // starts, and an unreachable repo can't hide them.
+        // A count costs a full `svn status`, so the stored one is served as-is and each
+        // reply says whether it has gone stale; the client recounts just those in the
+        // background with refresh=1. Without that, every return to the dashboard
+        // re-walked all four working copies (see counts_cache_load in lib/store.php).
         $ids = req()['ids'] ?? null;
         $want = is_array($ids) ? array_flip(array_filter($ids, 'is_string')) : null;
+        $refresh = !empty(req()['refresh']);
         $counts = [];
         foreach (projects_all() as $p) {
             if ($want !== null && !isset($want[$p['id']])) continue;
@@ -422,10 +435,22 @@ switch ($action) {
                 $counts[$p['id']] = ['error' => 'Folder not found'];
                 continue;
             }
+            if (!$refresh) {
+                $cached = counts_cache_load($p['id']);
+                if ($cached !== null) {
+                    $counts[$p['id']] = ['pendingCount' => $cached['count'],
+                                         'cached' => true, 'when' => $cached['when'],
+                                         'stale' => $cached['stale']];
+                    continue;
+                }
+            }
             $files = svn_status($p['path'], false, false, true);   // soft: one bad WC can't sink the batch
-            $counts[$p['id']] = $files === null
-                ? ['error' => 'Not a working copy']
-                : ['pendingCount' => count($files)];
+            if ($files === null) {
+                $counts[$p['id']] = ['error' => 'Not a working copy'];
+                continue;
+            }
+            counts_cache_save($p['id'], count($files));
+            $counts[$p['id']] = ['pendingCount' => count($files), 'cached' => false];
         }
         json_out(['ok' => true, 'counts' => $counts]);
     }

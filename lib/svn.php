@@ -10,8 +10,46 @@ require_once __DIR__ . '/auth.php';
  * `--password-from-stdin` so it never appears on the command line.
  * Returns ['code' => int, 'out' => string, 'err' => string].
  */
+/**
+ * Per-request accounting of time spent inside the svn CLI. A request that runs long is
+ * either waiting on svn (a big working copy, or a network op against a slow repo) or
+ * burning it in PHP (the unversioned-dir walk, hashing); the slow-request log needs to
+ * say which. Records total time, call count, and the single slowest command.
+ */
+function svn_time_record(array $cmd, float $ms): void {
+    $t = &svn_time_state();
+    $t['ms'] += $ms;
+    $t['calls']++;
+    if ($ms > $t['slowestMs']) {
+        $t['slowestMs'] = $ms;
+        // Keep the subcommand + target; drop the fixed auth/config prefix (and never
+        // put the username in a log file).
+        $skipWithValue = ['--username' => 1, '--config-option' => 1];
+        $skip = ['--non-interactive' => 1, '--no-auth-cache' => 1, '--password-from-stdin' => 1];
+        $args = [];
+        for ($i = 1; $i < count($cmd); $i++) {
+            if (isset($skipWithValue[$cmd[$i]])) { $i++; continue; }
+            if (isset($skip[$cmd[$i]])) continue;
+            $args[] = $cmd[$i];
+        }
+        $t['slowest'] = sprintf('%.0f ms  svn %s', $ms, implode(' ', array_slice($args, 0, 8)));
+    }
+}
+
+function &svn_time_state(): array {
+    static $t = ['ms' => 0.0, 'calls' => 0, 'slowestMs' => 0.0, 'slowest' => ''];
+    return $t;
+}
+
+/** ['ms' => total, 'calls' => int, 'slowest' => string] for this request. */
+function svn_time_summary(): array {
+    $t = svn_time_state();
+    return ['ms' => $t['ms'], 'calls' => $t['calls'], 'slowest' => $t['slowest']];
+}
+
 function svn_exec(array $cmd, string $cwd, ?string $stdin = null, int $timeoutSec = 0): array {
     if ($timeoutSec > 0) return svn_exec_timed($cmd, $cwd, $stdin, $timeoutSec);
+    $t0 = microtime(true);
     $proc = proc_open($cmd, [
         0 => ['pipe', 'r'],
         1 => ['pipe', 'w'],
@@ -27,6 +65,7 @@ function svn_exec(array $cmd, string $cwd, ?string $stdin = null, int $timeoutSe
     fclose($pipes[1]);
     fclose($pipes[2]);
     $code = proc_close($proc);
+    svn_time_record($cmd, (microtime(true) - $t0) * 1000);
     return ['code' => $code, 'out' => $out, 'err' => $err];
 }
 
@@ -43,6 +82,7 @@ function svn_exec(array $cmd, string $cwd, ?string $stdin = null, int $timeoutSe
  * child on expiry and reads the files. stdin stays a pipe (short write, no block).
  */
 function svn_exec_timed(array $cmd, string $cwd, ?string $stdin, int $timeoutSec): array {
+    $t0 = microtime(true);
     $outFile = tempnam(sys_get_temp_dir(), 'svo');
     $errFile = tempnam(sys_get_temp_dir(), 'sve');
     $proc = proc_open($cmd, [
@@ -68,6 +108,7 @@ function svn_exec_timed(array $cmd, string $cwd, ?string $stdin, int $timeoutSec
         usleep(50000);   // 50 ms
     }
     proc_close($proc);
+    svn_time_record($cmd, (microtime(true) - $t0) * 1000);
 
     $out = (string)@file_get_contents($outFile);
     $err = (string)@file_get_contents($errFile);
@@ -488,7 +529,12 @@ function wc_dirs(string $path, bool $includeIgnored = false): array {
  * [['rev' => int, 'author' => string], ...]. Quiet (-q) — no messages fetched.
  */
 function svn_log(string $projectPath, int $limit): array {
-    $r = svn_run(['log', '--xml', '-q', '-l', (string)$limit, '.'], $projectPath);
+    // Hard 15s cap: this is a network call on the project-open path, and the built-in
+    // server handles one request at a time — an unreachable repo host must not park the
+    // whole app behind serf's 60s inactivity timeout. The caller (commit_stats, for the
+    // perf bar) is decorative; the client already ignores its failures.
+    $r = svn_run(['log', '--xml', '-q', '-l', (string)$limit, '.'], $projectPath, 15);
+    if ($r['timeout'] ?? false) fail('Timed out contacting the repository (15s) — VPN / network down?', 504);
     if ($r['code'] !== 0) svn_fail_net('svn log failed', $r);
     $xml = simplexml_load_string($r['out']);
     if ($xml === false) fail('Could not parse svn log output', 500);
