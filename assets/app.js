@@ -93,7 +93,7 @@ async function runFileOp(path, fn) {
 // These get an AbortController — the status bar shows an × for them, and callers
 // may pass opts.timeoutMs for an automatic client-side abort.
 const ABORTABLE_ACTIONS = new Set([
-  'projects', 'status', 'dirs', 'commit_stats', 'diff', 'update_check', 'pending_counts', 'log', 'revdiff',
+  'projects', 'status', 'dirs', 'commit_stats', 'diff', 'update_check', 'log', 'revdiff',
   'eol_info', 'eol_scan', 'props_get', 'get_ignore',
   'merge_list', 'merge_log', 'merge_eligible', 'merge_preview',
   'master_status', 'settings_get',
@@ -117,7 +117,7 @@ function reportQueueWait(action, roundTripMs, serverMs, concurrent) {
 // anything, so a locked credential must not throw a master-password modal in the user's
 // face on app open. They fail instead, and the UI they feed offers the unlock (see
 // checkProjectUpdateNow). Every other action is user-initiated and prompts.
-const NO_PROMPT_ACTIONS = new Set(['update_check', 'commit_stats', 'pending_counts']);
+const NO_PROMPT_ACTIONS = new Set(['update_check', 'commit_stats']);
 
 async function api(action, params = {}, opts = {}) {
   const ctrl = ABORTABLE_ACTIONS.has(action) ? new AbortController() : null;
@@ -187,7 +187,6 @@ const OP_LABELS = {
   status: 'Refreshing status…', dirs: 'Loading folders…', commit_stats: 'Loading commit stats…', diff: 'Loading diff…',
   eol_info: 'Checking line endings…', eol_scan: 'Scanning line endings…', eol_fix: 'Fixing line endings…',
   commit: 'Committing…', revert: 'Reverting…', update: 'Updating from SVN…', update_check: 'Checking for updates…',
-  pending_counts: 'Counting pending changes…',
   add: 'Adding to SVN…', delete: 'Deleting…', move: 'Moving…', cleanup: 'Running svn cleanup…', review: 'Saving review…',
   log: 'Loading history…', revdiff: 'Loading revision diff…',
   extdiff: 'Opening diff in TortoiseSVN…', open_path: 'Opening file…', reveal: 'Revealing in Explorer…',
@@ -484,17 +483,16 @@ function renderDashboard(app) {
     list.innerHTML = state.projects.map(p => `
       <div class="proj-card" data-id="${p.id}">
         <div class="grow">
-          <div class="pname">${esc(p.name)} <span class="pcount" data-pcount="${p.id}"></span></div>
+          <div class="pname">${esc(p.name)}</div>
           <div class="ppath">${esc(p.path)}${p.url ? ' &nbsp;·&nbsp; ' + esc(p.url) : ''}</div>
         </div>
         <button class="btn sm ghost" data-edit="${p.id}">Edit</button>
         <button class="btn sm ghost danger" data-del="${p.id}">Remove</button>
         <div class="proj-update" data-upd="${p.id}"><button class="btn sm" disabled><span class="spinner"></span> Update</button></div>
       </div>`).join('');
-    // Paint from the last known state, then refresh: one local request for every
-    // card's pending count, then the per-project network checks one at a time.
-    // Results cached this session are reused, so the pass resumes where it left
-    // off after a trip into a project.
+    // Paint from the last known state, then run the per-project network checks one
+    // at a time. Results cached this session are reused, so the pass resumes where
+    // it left off after a trip into a project.
     refreshDashboardCards();
     const updAll = $('#btn-update-all', app);
     if (updAll) updAll.onclick = updateAllProjects;
@@ -635,17 +633,13 @@ function setProjectUpdateSlot(id, html) {
 
 // --------------------------------------------------------- dashboard cards
 //
-// Each card carries two independent facts, and they are fetched separately
-// because they cost wildly different amounts:
+// A card carries one fetched fact: whether the repo is ahead of the working copy,
+// which needs the repository HEAD — a network round-trip per project (up to 15s
+// server-side when the repo is unreachable).
 //
-//   pending count  — purely local `svn status`, no network. All projects come
-//                    back in ONE `pending_counts` request.
-//   update button  — needs the repository HEAD, i.e. a network round-trip per
-//                    project (up to 15s server-side when the repo is unreachable).
-//
-// They used to arrive together, which meant every card's count was stuck behind
-// its own — and every earlier project's — network call. Now the counts land
-// first, in one request, and the slow remote checks fill the buttons in after.
+// Cards deliberately do NOT show a pending-change count. Counting means a full
+// `svn status` walk per working copy, which made first load of the dashboard crawl
+// on large working copies; the count is right there once a project is opened.
 //
 // Remote checks run through a one-at-a-time queue: the app is normally served by
 // PHP's built-in server, which handles a single request at a time (its worker
@@ -702,15 +696,6 @@ function agoText(ms) {
 
 // ---- painting ----
 
-function paintProjectCount(id, c) {
-  const cnt = document.querySelector(`[data-pcount="${id}"]`);
-  if (!cnt) return;
-  if (c.error) { cnt.className = 'pcount'; cnt.textContent = c.error; return; }
-  if (typeof c.pendingCount !== 'number') return;
-  cnt.className = c.pendingCount > 0 ? 'pcount pending' : 'pcount clean';
-  cnt.textContent = c.pendingCount > 0 ? `${c.pendingCount} pending` : '✓ Clean';
-}
-
 // `stale` marks a value restored from a previous session — shown as-is (no
 // spinner: a known answer beats a placeholder) but labelled in the tooltip.
 function paintProjectUpdate(id, d, { stale = false, when = 0 } = {}) {
@@ -733,15 +718,11 @@ async function refreshDashboardCards() {
   for (const p of state.projects) {
     const s = saved[p.id];
     if (!s) continue;
-    paintProjectCount(p.id, s);
     paintProjectUpdate(p.id, s, { stale: true, when: s.when });
   }
-  // 2. Local, one request, no network: every card's pending count, served from the
-  //    server-side cache. Anything it reports stale is recounted in step 4.
-  const stale = await loadPendingCounts();
   if (pass !== dashPass || state.view !== 'dashboard') return;
 
-  // 3. Remote HEAD checks, one at a time. A card already showing a remembered
+  // 2. Remote HEAD checks, one at a time. A card already showing a remembered
   // answer keeps it (no spinner) until its fresh result lands.
   for (const p of state.projects) {
     const cached = updCheckCache.get(p.id);
@@ -749,29 +730,6 @@ async function refreshDashboardCards() {
     else if (!updateCheckPending(p.id)) checkProjectUpdate(p.id, { spinner: !saved[p.id] });
   }
   pumpUpdateChecks();
-
-  // 4. Recount whatever the cache served stale, in the background. The card keeps
-  //    showing the cached number until the fresh one lands, so a working copy that
-  //    takes 10 s to walk never leaves a card blank or the dashboard waiting.
-  if (stale.length) loadPendingCounts(stale, { refresh: true });
-}
-
-// Returns the ids whose count came back from a stale cache entry — i.e. the ones
-// worth recounting. `refresh` forces a real `svn status` for the ids given.
-async function loadPendingCounts(ids = null, { refresh = false } = {}) {
-  try {
-    const params = {};
-    if (ids) params.ids = ids;
-    if (refresh) params.refresh = 1;
-    const d = await api('pending_counts', params);
-    const stale = [];
-    for (const [id, c] of Object.entries(d.counts || {})) {
-      paintProjectCount(id, c);
-      if (typeof c.pendingCount === 'number') dashStoreSave(id, { pendingCount: c.pendingCount });
-      if (c.stale) stale.push(id);
-    }
-    return stale;
-  } catch { return []; /* counts stay as restored/blank; the cards are still usable */ }
 }
 
 // True if a fresh result for this project is already on its way (queued or in
@@ -788,9 +746,8 @@ function checkProjectUpdate(id, { spinner = true } = {}) {
   });
 }
 
-// Re-read both halves of one card: the local pending count and the remote HEAD.
+// Re-read the card's remote HEAD.
 async function recheckProject(id) {
-  await loadPendingCounts([id], { refresh: true });
   await checkProjectUpdate(id);
 }
 
@@ -865,7 +822,7 @@ async function runProjectUpdate(id) {
   } catch (err) {
     toast(err.message, 'err');
   }
-  await recheckProject(id);   // an update moves both the revision and the pending set
+  await recheckProject(id);   // an update moves the working-copy revision
 }
 
 // Update All: `svn update` every registered project, strictly one at a time —
@@ -1184,7 +1141,7 @@ async function openSettingsModal() {
 async function openProject(id) {
   // Stop dashboard update checks from competing with the project view's requests:
   // drop everything still queued, and forget this project's cached result — its
-  // pending count is about to change while we work in it.
+  // revision can move while we work in it (a commit here, an update there).
   dropQueuedUpdateChecks();
   updCheckCache.delete(id);
   state.view = 'project';
@@ -2344,8 +2301,7 @@ function openCleanupModal(relPath, label, proj = state.project) {
       const data = await api('cleanup', { id: proj.id, path: relPath, opts });
       toast(`Cleanup complete\n${data.output}`, 'ok');
       close();
-      // In the project view, re-pull status; on the dashboard, refresh the card
-      // (removing ignored/unversioned files changes its pending count).
+      // In the project view, re-pull status; on the dashboard, re-check the card.
       if (state.project) await refreshStatus();
       else checkProjectUpdate(proj.id);
     } catch (err) {

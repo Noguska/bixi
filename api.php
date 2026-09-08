@@ -269,13 +269,6 @@ switch ($action) {
         }
         unset($f);
 
-        // Same list the dashboard card counts, already paid for — so opening a project,
-        // or refreshing after a commit, keeps that card's cached count honest without
-        // a second `svn status`. Only the default view matches what the card counts.
-        if (empty(req()['includeIgnored']) && empty(req()['includeUnmodified'])) {
-            counts_cache_save($project['id'], count($files));
-        }
-
         json_out([
             'ok' => true,
             'project' => $project,
@@ -412,53 +405,11 @@ switch ($action) {
 
     // ------------------------------------------------------ update / revert
 
-    case 'pending_counts': {
-        // Dashboard, local half: the pending-change count + base revision for every
-        // registered project in ONE request, with no network access at all.
-        //
-        // These used to ride along inside update_check, which meant every card's
-        // count sat behind that project's `svn info -r HEAD` round-trip — and since
-        // the checks run one at a time, behind every earlier project's too. Split
-        // out, the whole dashboard fills in with counts before any network call
-        // starts, and an unreachable repo can't hide them.
-        // A count costs a full `svn status`, so the stored one is served as-is and each
-        // reply says whether it has gone stale; the client recounts just those in the
-        // background with refresh=1. Without that, every return to the dashboard
-        // re-walked all four working copies (see counts_cache_load in lib/store.php).
-        $ids = req()['ids'] ?? null;
-        $want = is_array($ids) ? array_flip(array_filter($ids, 'is_string')) : null;
-        $refresh = !empty(req()['refresh']);
-        $counts = [];
-        foreach (projects_all() as $p) {
-            if ($want !== null && !isset($want[$p['id']])) continue;
-            if (!is_dir($p['path'])) {
-                $counts[$p['id']] = ['error' => 'Folder not found'];
-                continue;
-            }
-            if (!$refresh) {
-                $cached = counts_cache_load($p['id']);
-                if ($cached !== null) {
-                    $counts[$p['id']] = ['pendingCount' => $cached['count'],
-                                         'cached' => true, 'when' => $cached['when'],
-                                         'stale' => $cached['stale']];
-                    continue;
-                }
-            }
-            $files = svn_status($p['path'], false, false, true);   // soft: one bad WC can't sink the batch
-            if ($files === null) {
-                $counts[$p['id']] = ['error' => 'Not a working copy'];
-                continue;
-            }
-            counts_cache_save($p['id'], count($files));
-            $counts[$p['id']] = ['pendingCount' => count($files), 'cached' => false];
-        }
-        json_out(['ok' => true, 'counts' => $counts]);
-    }
-
     case 'update_check': {
-        // Dashboard, remote half: is the repo ahead of this working copy? Compares
-        // the WC base revision to the repository HEAD (one network round-trip via
-        // -r HEAD). The pending count is NOT computed here — see `pending_counts`.
+        // Dashboard: is the repo ahead of this working copy? Compares the WC base
+        // revision to the repository HEAD (one network round-trip via -r HEAD).
+        // Deliberately no pending-change count — that costs a full `svn status` walk
+        // per project and made first load of the dashboard crawl.
         $project = project_get(req_str('id'));
         $local = (int)svn_info($project['path'])['revision'];
         $head  = svn_remote_revision($project['path']);
