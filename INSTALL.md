@@ -61,7 +61,11 @@ Windows; see [§5](#5-external-diff-tool--desktop-launching).
 ## 4. First-time setup in the app
 
 1. **Sign in to SVN** (top-right) — one global username/password used for all repo
-   access. It's stored under `data/` on this machine only.
+   access. It's stored under `data/` on this machine only. The login is checked against
+   a real repository before it is stored, so a typo is caught here rather than at your
+   first commit; on a first run nothing is registered yet, so the dialog asks for a
+   repository URL to check it against. You can save an unverified password if the
+   repository is unreachable, but you'll be told that's what you're doing.
 2. **Add a project** — on the dashboard, pick one of two tabs:
    - **Register existing** — a name and the path to a working copy you already
      have (e.g. `C:\projects\myproject` or `/home/me/projects/app`).
@@ -159,3 +163,13 @@ your settings and review state.
 - **Port already in use** — start with a different `PORT` (see §3).
 - **Move to Trash fails on macOS/Linux** — sending deletions to the OS trash is
   currently Windows-only; use *Delete Forever* (or revert) on macOS/Linux.
+- **Forgotten master password / wrong SVN password saved** — there's no recovery for
+  the master password, so delete the stored credential and set it up again:
+  **Settings** (top right of the dashboard) → **Danger zone** → **Delete stored SVN
+  credentials** → confirm. That removes `data/auth.json`, every unlock session, the
+  throttle state and the device key; the app returns to "not set up" and the top-right
+  button becomes **Set SVN password** again.
+  If it reports that a file could not be deleted, it names the file: it's either open in
+  another process or owned by a different account (typical when Apache runs as a service
+  and you're now running `run.cmd` as yourself, or vice versa). Delete that file by hand
+  and reload. Nothing else is removed when this happens, so the install stays recoverable.

@@ -255,7 +255,16 @@ function svn_fail_net(string $what, array $r): never {
 /**
  * Verify a username/password against a repository URL (a real network round-trip).
  * The password is fed via stdin, never the command line.
- * Returns ['ok' => bool, 'error' => string].
+ *
+ * Returns ['ok' => bool, 'reason' => 'ok'|'auth'|'unreachable', 'error' => string].
+ * The caller must treat those two failures differently: 'auth' is a credential the
+ * server actively rejected (never store it), 'unreachable' means we simply could not
+ * ask (VPN down, bad URL, server error) — unproven, not wrong.
+ *
+ * Caveat: this proves the credential only on a server that validates the credentials
+ * it is offered. A repository that allows anonymous read AND ignores an offered
+ * Authorization header answers `info` with 200 whatever the password is, so a pass
+ * here is evidence, not proof. A wrong password then surfaces at the first commit.
  */
 function svn_check_auth(string $username, string $password, string $url): array {
     $cmd = [
@@ -264,13 +273,18 @@ function svn_check_auth(string $username, string $password, string $url): array 
         'info', '--xml', '--', $url,
     ];
     $r = svn_exec($cmd, sys_get_temp_dir(), $password, 20);
-    if ($r['timeout'] ?? false) return ['ok' => false, 'error' => 'Could not reach the repository (timed out after 20s) — VPN / network down?'];
-    if ($r['code'] === 0) return ['ok' => true, 'error' => ''];
+    if ($r['timeout'] ?? false) {
+        return ['ok' => false, 'reason' => 'unreachable',
+                'error' => 'Could not reach the repository (timed out after 20s) — VPN / network down?'];
+    }
+    if ($r['code'] === 0) return ['ok' => true, 'reason' => 'ok', 'error' => ''];
     $err = trim($r['err']);
     if (svn_is_auth_error($err)) {
-        return ['ok' => false, 'error' => 'SVN authentication failed — check the username and password.'];
+        return ['ok' => false, 'reason' => 'auth',
+                'error' => 'SVN rejected that username and password.'];
     }
-    return ['ok' => false, 'error' => 'Could not verify credentials: ' . ($err !== '' ? $err : 'svn exited with code ' . $r['code'])];
+    return ['ok' => false, 'reason' => 'unreachable',
+            'error' => 'Could not verify credentials: ' . ($err !== '' ? $err : 'svn exited with code ' . $r['code'])];
 }
 
 /**

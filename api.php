@@ -37,6 +37,10 @@ switch ($action) {
             'username'   => master_username(),
             'unlocked'   => $session['ok'],
             'svn'        => svn_preflight(),
+            // A repo URL we could test a credential against, or null when nothing is
+            // registered yet. The setup dialog asks for one when this is null, so a
+            // first-run password is still verified before it is stored.
+            'verifyUrl'  => master_verify_url(),
         ]);
 
     case 'master_setup': {
@@ -52,19 +56,41 @@ switch ($action) {
         if ($username === '') fail('SVN username is required');
         if ($password === '') fail('SVN password is required');
 
-        // Validate the SVN credential against the first registered repo URL (network check).
-        $url = '';
-        foreach (projects_all() as $p) {
-            if (!empty($p['url'])) { $url = $p['url']; break; }
-        }
-        if ($url !== '') {
+        // Validate the SVN credential against a real repository before storing it.
+        // The URL comes from the request (first-run: nothing is registered yet) or from
+        // the first registered project. Three outcomes:
+        //   rejected    -> hard fail, never stored. A wrong password is worth nothing.
+        //   unverified  -> we could not ask (no URL, or the server was unreachable).
+        //                  Answer with `verify` so the client can warn and re-submit
+        //                  with force=true; storing unverified is the user's call.
+        //   verified    -> store, and say so.
+        $url   = trim((string) (req()['repoUrl'] ?? ''));
+        $force = !empty(req()['force']);
+        if ($url === '') $url = (string) master_verify_url();
+
+        $verified = false;
+        if ($url === '') {
+            if (!$force) {
+                json_out(['ok' => false, 'verify' => 'no_repo', 'error' =>
+                    'No repository is registered yet, so the SVN password cannot be checked. '
+                  . 'Enter a repository URL to verify it now, or save it unverified.']);
+            }
+        } else {
             $chk = svn_check_auth($username, $password, $url);
-            if (!$chk['ok']) fail($chk['error']);
+            if ($chk['ok']) {
+                $verified = true;
+            } elseif (($chk['reason'] ?? '') === 'auth') {
+                fail($chk['error'] . ' Nothing was saved.', 401);
+            } elseif (!$force) {
+                json_out(['ok' => false, 'verify' => 'unreachable', 'verifyUrl' => $url,
+                          'error' => $chk['error']]);
+            }
         }
 
         master_setup($master, $username, $password);
         master_throttle_reset();
-        json_out(['ok' => true, 'username' => $username]);
+        json_out(['ok' => true, 'username' => $username, 'verified' => $verified,
+                  'verifyUrl' => $url !== '' ? $url : null]);
     }
 
     case 'master_unlock': {
@@ -114,7 +140,25 @@ switch ($action) {
     case 'master_reset': {
         // Delete every auth artifact (encrypted credential, sessions, throttle, device
         // key). Not gated — enables recovery from a forgotten master password. Destructive.
+        // A delete CAN fail (file locked, or the web-server account can't delete a file
+        // another account wrote). Say so instead of reporting a reset that didn't happen:
+        // a silent failure leaves the user still locked out with no idea why.
         $res = master_reset();
+        if (!empty($res['failed'])) {
+            // realpath() so the user is told a path they can actually paste into Explorer
+            // (DATA_DIR is built as APP_ROOT . '/..' and reads oddly otherwise).
+            $what = implode('; ', array_map(
+                fn($f) => $f['what'] . ' — ' . (realpath($f['path']) ?: $f['path']), $res['failed']));
+            json_out([
+                'ok'      => false,
+                'removed' => $res['removed'],
+                'failed'  => $res['failed'],
+                'error'   => 'Could not delete ' . $what . '. The file is open in another process, '
+                           . 'or the account running this app cannot delete it (common when Apache '
+                           . 'runs as a service and the file was written by another account). Delete '
+                           . 'it by hand and reload, then set the SVN credential up again.',
+            ], 500);
+        }
         json_out(['ok' => true, 'removed' => $res['removed']]);
     }
 

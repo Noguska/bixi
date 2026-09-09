@@ -44,6 +44,18 @@ function master_username(): ?string {
     return (is_string($u) && $u !== '') ? $u : null;
 }
 
+/**
+ * A repository URL the stored credential can be tested against, or null when no project
+ * is registered yet (the first-run case — the setup dialog then asks for one, so a
+ * password is never stored without at least the chance to verify it).
+ */
+function master_verify_url(): ?string {
+    foreach (projects_all() as $p) {
+        if (!empty($p['url']) && is_string($p['url'])) return $p['url'];
+    }
+    return null;
+}
+
 /** AAD that binds a ciphertext to its account + format version. */
 function master_aad(string $username): string {
     return 'user=' . $username . '|' . MASTER_AAD_VERSION;
@@ -198,33 +210,60 @@ function master_lock_all(): void {
  * Full reset — delete EVERY auth artifact: the encrypted credential (auth.json), all
  * unlock sessions, the throttle state, and the machine-bound device key (pepper). Leaves
  * the app in a fresh "not set up" state; the next setup mints a new device key.
- * Irreversible — the encrypted credential becomes unrecoverable. Returns a human-readable
- * list of what was removed (for the UI). Intentionally does NOT require an unlocked session,
- * so a forgotten master password can still be recovered from.
+ * Irreversible — the encrypted credential becomes unrecoverable. Intentionally does NOT
+ * require an unlocked session, so a forgotten master password can still be recovered from.
+ *
+ * Every delete is checked, because they really can fail (a file locked by another process,
+ * or a web-server account without delete permission on a file another account wrote — the
+ * Apache-as-a-service case). Returns ['removed' => [...], 'failed' => [['what','path'],...]]
+ * so the caller can report a failure instead of claiming a reset that did not happen.
  */
 function master_reset(): array {
     $removed = [];
+    $failed  = [];
 
-    if (is_file(master_auth_file()) && @unlink(master_auth_file())) $removed[] = 'encrypted credential';
+    // The encrypted credential goes first, and its outcome gates the device key below.
+    // Dropping the pepper while auth.json survives is the worst of both worlds: still
+    // "configured", but the correct master password is now rejected and the credential
+    // can never be decrypted again. So a failure here stops us short of that.
+    $credGone = true;
+    if (is_file(master_auth_file())) {
+        if (@unlink(master_auth_file())) {
+            $removed[] = 'encrypted credential';
+        } else {
+            $failed[] = ['what' => 'the encrypted credential', 'path' => master_auth_file()];
+            $credGone = false;
+        }
+    }
 
     $n = 0;
-    foreach (glob(master_sessions_dir() . '/*.json') ?: [] as $s) { if (@unlink($s)) $n++; }
+    foreach (glob(master_sessions_dir() . '/*.json') ?: [] as $s) {
+        if (@unlink($s)) $n++;
+        else $failed[] = ['what' => 'an unlock session', 'path' => $s];
+    }
     if ($n) $removed[] = $n . ' active session' . ($n === 1 ? '' : 's');
     $ht = master_sessions_dir() . '/.htaccess';
     if (is_file($ht)) @unlink($ht);
     if (is_dir(master_sessions_dir())) @rmdir(master_sessions_dir());
 
-    if (is_file(master_throttle_file()) && @unlink(master_throttle_file())) $removed[] = 'throttle state';
+    if (is_file(master_throttle_file())) {
+        if (@unlink(master_throttle_file())) $removed[] = 'throttle state';
+        else $failed[] = ['what' => 'the throttle state', 'path' => master_throttle_file()];
+    }
 
     // Every location, not just the current one: a key left behind by an older build would
     // otherwise be carried forward by device_key() and resurrect the pepper we just dropped.
-    $keys = 0;
-    foreach (array_merge([device_key_path()], device_key_legacy_paths()) as $dk) {
-        if (is_file($dk) && @unlink($dk)) $keys++;
+    if ($credGone) {
+        $keys = 0;
+        foreach (array_merge([device_key_path()], device_key_legacy_paths()) as $dk) {
+            if (!is_file($dk)) continue;
+            if (@unlink($dk)) $keys++;
+            else $failed[] = ['what' => 'the device key', 'path' => $dk];
+        }
+        if ($keys) $removed[] = 'device key (pepper)' . ($keys > 1 ? ' ×' . $keys : '');
     }
-    if ($keys) $removed[] = 'device key (pepper)' . ($keys > 1 ? ' ×' . $keys : '');
 
-    return ['removed' => $removed];
+    return ['removed' => $removed, 'failed' => $failed];
 }
 
 /** Remove expired session files. Returns the count swept. */

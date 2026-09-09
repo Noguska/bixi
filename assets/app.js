@@ -46,7 +46,7 @@ const state = {
   busyCount: 0,         // >0 while a write op is in flight (locks the commit bar)
   committing: false,    // commit specifically — drives the Commit button spinner
   busyPaths: new Set(), // paths with an in-flight op (read/revert/…): row spinner
-  auth: { configured: false, username: null, unlocked: false },  // master-password / SVN credential state
+  auth: { configured: false, username: null, unlocked: false, verifyUrl: null },  // master-password / SVN credential state
   activeOps: new Map(), // id -> {label, ctrl} for the bottom status bar (ctrl set = abortable)
 };
 
@@ -171,7 +171,13 @@ async function api(action, params = {}, opts = {}) {
       return await api(action, params, { ...opts, retried: true });
     }
 
-    if (!data.ok) throw new Error(data.error || 'Request failed');
+    if (!data.ok) {
+      const err = new Error(data.error || 'Request failed');
+      // Structured detail some callers act on rather than just showing (master_setup
+      // answers `verify` when it could not prove the SVN password — see the setup modal).
+      if (data.verify) { err.verify = data.verify; err.verifyUrl = data.verifyUrl || null; }
+      throw err;
+    }
     return data;
   } finally {
     if (timer) clearTimeout(timer);
@@ -412,9 +418,10 @@ async function loadAuth() {
       configured: !!data.configured,
       username: data.username || null,
       unlocked: !!data.unlocked,
+      verifyUrl: data.verifyUrl || null,
     };
   } catch {
-    state.auth = { configured: false, username: null, unlocked: false };
+    state.auth = { configured: false, username: null, unlocked: false, verifyUrl: null };
   }
 }
 
@@ -963,7 +970,10 @@ function openMasterUnlockModal() {
   return passwordModal({
     title: 'Unlock SVN credentials',
     intro: 'Enter your master password to unlock the stored SVN password for this browser session. ' +
-           'You can skip this — committing will ask again.',
+           'You can skip this — committing will ask again.' +
+           '<p class="mnote">Forgotten it? There is no recovery — delete the stored credential and set it ' +
+           'up again: <b>Settings</b> (top right of the dashboard) → <b>Danger zone</b> → ' +
+           '<b>Delete stored SVN credentials</b>.</p>',
     fields: [{ id: 'masterPassword', label: 'Master password', placeholder: 'master password' }],
     submitLabel: 'Unlock',
     onSubmit: async ({ masterPassword }) => {
@@ -976,26 +986,63 @@ function openMasterUnlockModal() {
 }
 
 function openMasterSetupModal() {
+  // The SVN password is proved against a real repository before it is stored. On a first
+  // run nothing is registered yet, so there is nothing to prove it against — ask for a URL
+  // rather than silently storing a password nobody has checked (which then fails, opaquely,
+  // at the first commit).
+  const repo = (state.auth && state.auth.verifyUrl) || null;
+  const fields = [
+    { id: 'masterPassword', label: 'Master password', placeholder: 'choose a master password' },
+    { id: 'masterConfirm',  label: 'Confirm master password', placeholder: 'repeat master password', gap: true },
+    { id: 'username', label: 'SVN username', type: 'text', placeholder: 'svn username', gap: true },
+    { id: 'password', label: 'SVN password', placeholder: 'svn password', gap: true },
+  ];
+  if (!repo) {
+    fields.push({ id: 'repoUrl', label: 'Repository URL (to check the login)', type: 'text',
+                  placeholder: 'https://svn.example.com/repo/trunk', gap: true });
+  }
+
   return passwordModal({
     title: 'Set up SVN credentials',
     intro: 'Choose a master password and enter your SVN login. The SVN password is encrypted with the ' +
-           'master password and stored on this server; the master password itself is never stored.',
-    fields: [
-      { id: 'masterPassword', label: 'Master password', placeholder: 'choose a master password' },
-      { id: 'masterConfirm',  label: 'Confirm master password', placeholder: 'repeat master password', gap: true },
-      { id: 'username', label: 'SVN username', type: 'text', placeholder: 'svn username', gap: true },
-      { id: 'password', label: 'SVN password', placeholder: 'svn password', gap: true },
-    ],
+           'master password and stored on this server; the master password itself is never stored.' +
+           (repo
+             ? '<p class="mnote">Your SVN login is checked against <code>' + esc(repo) + '</code> before it is stored.</p>'
+             : '<p class="mnote">No project is registered yet, so there is nothing to check the login against. ' +
+               'Add a repository URL and it will be verified before it is saved.</p>'),
+    fields,
     submitLabel: 'Save & unlock',
-    onSubmit: async ({ masterPassword, masterConfirm, username, password }) => {
+    onSubmit: async ({ masterPassword, masterConfirm, username, password, repoUrl }) => {
       if (!masterPassword) throw new Error('Master password is required');
       if (masterPassword !== masterConfirm) throw new Error('Master passwords do not match');
       if (!username.trim()) throw new Error('SVN username is required');
       if (!password) throw new Error('SVN password is required');
-      await api('master_setup', { masterPassword, username, password });   // validates against the repo
-      const u = await api('master_unlock', { masterPassword });            // start a session right away
+
+      const save = force => api('master_setup',
+        { masterPassword, username, password, repoUrl: (repoUrl || '').trim(), force });
+
+      // A rejected password throws straight through (nothing is stored). `verify` means we
+      // could not ask at all — unproven, not wrong, so it's the user's call whether to save.
+      let data;
+      try {
+        data = await save(false);
+      } catch (err) {
+        if (!err.verify) throw err;
+        const why = err.verify === 'no_repo'
+          ? 'Your SVN password could not be checked — no repository URL was given.'
+          : 'Your SVN password could not be checked against ' + (err.verifyUrl || 'the repository') + ':\n\n' + err.message;
+        if (!confirm(why + '\n\nSave it anyway? If it turns out to be wrong you will find out at your ' +
+                     'first commit, and can fix it from Settings → Delete stored SVN credentials.')) {
+          throw new Error('Cancelled — nothing was saved');
+        }
+        data = await save(true);
+      }
+
+      const u = await api('master_unlock', { masterPassword });   // start a session right away
       setMasterSession({ token: u.token, key: u.key });
-      return 'SVN credentials saved and unlocked';
+      if (data.verified) return 'SVN credentials verified, saved and unlocked';
+      toast('Saved and unlocked — but the SVN password could not be verified', 'warn');
+      return null;
     },
   });
 }
