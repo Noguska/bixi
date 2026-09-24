@@ -209,8 +209,28 @@ switch ($action) {
         if ($name === '' || $path === '') fail('Name and path are required');
         if (!is_dir($path)) fail("Directory not found: $path");
         $info = svn_info($path); // also validates it's a working copy
+
+        // Edit may also re-point the working copy at a new repo URL: `relocate` when the
+        // server moved (same repository), `switch` for another branch/path. The stored
+        // url is always re-read from the working copy afterwards, never taken on trust.
+        $newUrl = rtrim(trim(req_str('url', '')), '/');
+        $output = '';
+        if ($id !== '' && $newUrl !== '' && $newUrl !== rtrim($info['url'], '/')) {
+            $mode = req_str('urlMode', '');
+            if ($mode === 'relocate') {
+                $output = svn_relocate($path, $info['url'], $newUrl);
+            } elseif ($mode === 'switch') {
+                @set_time_limit(0);   // a switch transfers files like an update
+                $output = svn_switch($path, $newUrl);
+            } else {
+                fail('Choose Relocate or Switch to change the repository URL');
+            }
+            dirs_cache_clear($id);
+            $info = svn_info($path, true);
+        }
+
         $project = project_save(['id' => $id, 'name' => $name, 'path' => $path, 'url' => $info['url']]);
-        json_out(['ok' => true, 'project' => $project]);
+        json_out(['ok' => true, 'project' => $project, 'output' => $output]);
     }
 
     case 'project_delete':

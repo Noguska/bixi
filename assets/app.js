@@ -590,11 +590,74 @@ function renderDashboard(app) {
   renderAuthArea();
 }
 
-async function editProject(p) {
-  const name = prompt('Project name:', p.name); if (name === null) return;
-  const path = prompt('Working copy path:', p.path); if (path === null) return;
-  try { await api('project_save', { id: p.id, name, path }); await loadProjects(); render(); }
-  catch (err) { toast(err.message, 'err'); }
+// Edit a project's name, path, and repository URL. A changed URL has to be applied to
+// the working copy itself, so the user picks how: relocate (same repo, new address) or
+// switch (another branch/path in the repo).
+function editProject(p) {
+  const overlay = document.createElement('div');
+  overlay.className = 'modal-overlay';
+  overlay.innerHTML = `
+    <div class="modal">
+      <h3>Edit Project</h3>
+      <div class="mpath">${esc(p.path)}</div>
+      <div class="section-label">Name</div>
+      <input type="text" id="ep-name" autocomplete="off">
+      <div class="section-label" style="margin-top:12px">Working copy path</div>
+      <input type="text" id="ep-path" autocomplete="off" spellcheck="false">
+      <div class="section-label" style="margin-top:12px">Repository URL</div>
+      <input type="text" id="ep-url" autocomplete="off" spellcheck="false">
+      <div id="ep-mode" class="hidden" style="margin-top:8px">
+        <label class="chk"><input type="radio" name="ep-mode" value="relocate">
+          <span>Relocate — the server moved<br><em>Same repository at a new address (new host, https, new path prefix).
+            Only the stored URLs change; files and pending changes are untouched.</em></span></label>
+        <label class="chk"><input type="radio" name="ep-mode" value="switch">
+          <span>Switch — a different branch or path<br><em>Runs <code>svn switch</code>: downloads and merges files
+            like an update. Pending changes are kept, but may conflict.</em></span></label>
+      </div>
+      <div class="macts">
+        <button class="btn" id="ep-cancel">Cancel</button>
+        <button class="btn primary" id="ep-save">Save</button>
+      </div>
+    </div>`;
+  document.body.appendChild(overlay);
+  const nameIn = $('#ep-name', overlay), pathIn = $('#ep-path', overlay), urlIn = $('#ep-url', overlay);
+  nameIn.value = p.name; pathIn.value = p.path; urlIn.value = p.url || '';
+  nameIn.focus(); nameIn.select();
+
+  const norm = u => u.trim().replace(/\/+$/, '');
+  const urlChanged = () => norm(urlIn.value) !== '' && norm(urlIn.value) !== norm(p.url || '');
+  urlIn.oninput = () => $('#ep-mode', overlay).classList.toggle('hidden', !urlChanged());
+
+  const close = () => overlay.remove();
+  $('#ep-cancel', overlay).onclick = close;
+  overlay.onclick = e => { if (e.target === overlay) close(); };
+
+  const save = async () => {
+    const params = { id: p.id, name: nameIn.value.trim(), path: pathIn.value.trim() };
+    if (urlChanged()) {
+      const mode = overlay.querySelector('input[name="ep-mode"]:checked');
+      if (!mode) return toast('Choose Relocate or Switch to change the repository URL', 'err');
+      params.url = norm(urlIn.value);
+      params.urlMode = mode.value;
+    }
+    const btn = $('#ep-save', overlay);
+    btn.disabled = true;
+    btn.textContent = params.urlMode === 'switch' ? 'Switching…' : params.urlMode === 'relocate' ? 'Relocating…' : 'Saving…';
+    try {
+      const res = await api('project_save', params);
+      close();
+      if (params.urlMode) toast(`Repository URL changed (${params.urlMode})${res.output ? '\n' + res.output : ''}`, 'ok');
+      await loadProjects(); render();
+    } catch (err) {
+      btn.disabled = false; btn.textContent = 'Save';
+      toast(err.message, 'err');
+    }
+  };
+  $('#ep-save', overlay).onclick = save;
+  overlay.querySelectorAll('input[type=text]').forEach(inp => inp.onkeydown = e => {
+    if (e.key === 'Escape') close();
+    if (e.key === 'Enter') save();
+  });
 }
 
 async function removeProject(p) {

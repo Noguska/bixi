@@ -293,9 +293,9 @@ function svn_check_auth(string $username, string $password, string $url): array 
  * copy's revision from more than one endpoint, and each miss costs an svn process
  * spawn (30-120 ms measured).
  */
-function svn_info(string $path): array {
+function svn_info(string $path, bool $fresh = false): array {
     static $cache = [];
-    if (isset($cache[$path])) return $cache[$path];
+    if (!$fresh && isset($cache[$path])) return $cache[$path];
     $r = svn_run(['info', '--xml', '.'], $path);
     if ($r['code'] !== 0) fail('Not an SVN working copy: ' . trim($r['err']));
     $xml = simplexml_load_string($r['out']);
@@ -305,6 +305,50 @@ function svn_info(string $path): array {
         'root' => (string)$entry->repository->root,
         'revision' => (string)$entry['revision'],
     ];
+}
+
+/**
+ * Point a working copy at the same repository under a new address (server moved,
+ * http→https, ...). Rewrites stored URLs only — no files change. svn only relocates
+ * from the working-copy root, and a project may be a subfolder of one, so this
+ * strips the path tail both URLs share and relocates the root by prefix:
+ * .../svn/acme/trunk/web → .../acme/trunk/web relocates ".../svn/" → ".../".
+ * svn refuses if the new URL is a different repository (UUID mismatch).
+ */
+function svn_relocate(string $projectPath, string $oldUrl, string $newUrl): string {
+    $r = svn_run(['info', '--show-item', 'wc-root', '.'], $projectPath);
+    if ($r['code'] !== 0) fail('svn info failed: ' . trim($r['err']), 500);
+    $wcRoot = trim($r['out']);
+
+    $from = rtrim($oldUrl, '/');
+    $to   = rtrim($newUrl, '/');
+    $hostEnd = fn(string $u) => (int)strpos($u, '://') + 2;   // index of the "//" 2nd slash
+    if (str_contains($from, '://') && str_contains($to, '://')) {
+        while (true) {
+            $a = strrpos($from, '/');
+            $b = strrpos($to, '/');
+            // Never eat into scheme://host — that part is what's being relocated.
+            if ($a <= $hostEnd($from) || $b <= $hostEnd($to)) break;
+            if (substr($from, $a) !== substr($to, $b)) break;
+            $from = substr($from, 0, $a);
+            $to   = substr($to, 0, $b);
+        }
+    }
+
+    $r = svn_run(['relocate', '--', $from, $to, $wcRoot], $projectPath);
+    if ($r['code'] !== 0) svn_fail_net('svn relocate failed', $r);
+    return trim($r['out']);
+}
+
+/**
+ * Switch a working copy (or the project's subfolder of one) to another path in the
+ * same repository — typically a different branch. Downloads and merges files like an
+ * update; conflicts with pending changes are postponed, as `svn_update` does.
+ */
+function svn_switch(string $projectPath, string $newUrl): string {
+    $r = svn_run(['switch', '--accept', 'postpone', '--', $newUrl, '.'], $projectPath);
+    if ($r['code'] !== 0) svn_fail_net('svn switch failed', $r);
+    return trim($r['out']);
 }
 
 /**
