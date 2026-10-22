@@ -1880,6 +1880,8 @@ function confirmBatchRemoveAdd(files) {
 }
 
 function confirmBatchDelete(files) {
+  // Only versioned items can be removed from SVN while staying on disk.
+  const versioned = files.filter(f => f.status !== 'unversioned' && f.status !== 'ignored');
   const overlay = document.createElement('div');
   overlay.className = 'modal-overlay';
   overlay.innerHTML = `
@@ -1888,10 +1890,15 @@ function confirmBatchDelete(files) {
       <div class="mpath">${esc(files.length)} selected item(s)</div>
       <p class="warn-text">Versioned items are scheduled for deletion in SVN (commit to make permanent);
       unversioned items are removed from disk.</p>
-      <p class="warn-text"><b>Move To Trash</b> sends recoverable copies to the Windows Recycle Bin.
+      <p class="warn-text">${versioned.length
+        ? `<b>Remove From SVN Only</b> schedules the ${versioned.length} versioned item(s) for deletion
+           but keeps them on disk (they become unversioned after you commit); unversioned items are
+           left alone. `
+        : ''}<b>Move To Trash</b> sends recoverable copies to the Windows Recycle Bin.
         <b>Delete Forever</b> cannot be undone.</p>
       <div class="macts">
         <button class="btn" id="bdel-cancel">Cancel</button>
+        ${versioned.length ? `<button class="btn" id="bdel-svn">Remove From SVN Only</button>` : ''}
         <button class="btn" id="bdel-trash">Move To Trash</button>
         <button class="btn danger" id="bdel-forever">Delete Forever</button>
       </div>
@@ -1902,10 +1909,11 @@ function confirmBatchDelete(files) {
   $('#bdel-cancel', overlay).onclick = close;
   overlay.onclick = e => { if (e.target === overlay) close(); };
   document.addEventListener('keydown', onEsc);
-  const run = mode => {
+  const run = (mode, targets = files, verb = 'Deleted') => {
     close();
-    runBatch(files, 'Deleted', f => api('delete', { id: state.project.id, path: f.path, mode, status: f.status }));
+    runBatch(targets, verb, f => api('delete', { id: state.project.id, path: f.path, mode, status: f.status }));
   };
+  if (versioned.length) $('#bdel-svn', overlay).onclick = () => run('svn', versioned, 'Removed from SVN');
   $('#bdel-trash', overlay).onclick = () => run('trash');
   $('#bdel-forever', overlay).onclick = () => run('forever');
 }
@@ -2319,7 +2327,7 @@ function confirmDelete(relPath, label, isDir, status) {
         ? `This schedules ${scope} for deletion in SVN (commit to make it permanent in the repository).`
         : `This removes ${scope} from disk.`}</p>
       <p class="warn-text">${versioned
-        ? `<b>SVN Delete Only</b> schedules the deletion but keeps the ${kind} on disk (it becomes
+        ? `<b>Remove From SVN Only</b> schedules the deletion but keeps the ${kind} on disk (it becomes
            unversioned after you commit). <b>Move To Trash</b> sends a recoverable copy to the Windows
            Recycle Bin. <b>Delete Forever</b> cannot be undone.`
         : `<b>Move To Trash</b> sends a recoverable copy to the Windows Recycle Bin.
@@ -2328,7 +2336,7 @@ function confirmDelete(relPath, label, isDir, status) {
         <span>Also add <code>${esc(label)}</code> to the parent folder's <code>svn:ignore</code></span></label>
       <div class="macts">
         <button class="btn" id="del-cancel">Cancel</button>
-        ${versioned ? `<button class="btn" id="del-svn">SVN Delete Only</button>` : ''}
+        ${versioned ? `<button class="btn" id="del-svn">Remove From SVN Only</button>` : ''}
         <button class="btn" id="del-trash">Move To Trash</button>
         <button class="btn danger" id="del-forever">Delete Forever</button>
       </div>

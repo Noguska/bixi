@@ -532,7 +532,7 @@ switch ($action) {
 
         // 'svn' (schedule deletion, keep the working file) only makes sense for
         // versioned items — there's nothing for SVN to schedule otherwise.
-        if ($mode === 'svn' && !$versioned) fail('SVN Delete applies only to versioned items.');
+        if ($mode === 'svn' && !$versioned) fail('Remove From SVN Only applies only to versioned items.');
 
         // Optionally add the item's name to its parent directory's svn:ignore. Done
         // first so a failure here (e.g. an unversioned parent) aborts before anything
