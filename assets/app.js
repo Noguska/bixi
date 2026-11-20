@@ -1371,7 +1371,9 @@ function buildTree() {
   }
   for (const f of state.files) {
     let dir = f.path.includes('/') ? f.path.slice(0, f.path.lastIndexOf('/')) : '';
-    if (f.isDir) dir = f.path; // a pending dir counts as its own node
+    // a pending dir counts as its own node — except the project-root row ('.'),
+    // which belongs to the root node itself
+    if (f.isDir && f.path !== '.') dir = f.path;
     counts.set('', (counts.get('') || 0) + 1);
     addRev('', f.revision);
     let acc = '';
@@ -1666,9 +1668,11 @@ function menuFor(relPath, label, isDir, status, opts = {}) {
   if (!isDir && onDisk) items.push({ label: 'Open', icon: 'open', onClick: () => openPath(relPath, label) });
   items.push({ label: 'Open in Explorer', icon: 'explorer', onClick: () => revealInExplorer(relPath, label) });
   items.push(copyMenu(relPath));
+  // '' is the tree's root node; '.' is the project-root row (its own prop edits).
+  const isRoot = relPath === '' || relPath === '.';
   // Move into another folder (svn move for versioned items, disk move otherwise).
   // Not for the project root or items with no working file to relocate.
-  const movable = relPath !== '' && status !== 'deleted' && status !== 'missing';
+  const movable = !isRoot && status !== 'deleted' && status !== 'missing';
   if (movable && !opts.noDestructive) {
     items.push({ label: 'Move To…', icon: 'move',
       onClick: () => openMoveModal([{ path: relPath, label, isDir, status }]) });
@@ -1701,7 +1705,7 @@ function menuFor(relPath, label, isDir, status, opts = {}) {
     // "Undo Add…" rather than the generic (and misleading) "Revert…".
     if (status === 'added') items.push({ label: 'Undo Add…', icon: 'revert', onClick: () => confirmRemoveAdd(relPath, label, isDir) });
     else if (status !== 'ignored') items.push({ label: 'Revert…', icon: 'revert', danger: true, onClick: () => confirmRevert(relPath, label, isDir) });
-    if (relPath !== '') items.push({ label: 'Delete…', icon: 'delete', danger: true, onClick: () => confirmDelete(relPath, label, isDir, status) });
+    if (!isRoot) items.push({ label: 'Delete…', icon: 'delete', danger: true, onClick: () => confirmDelete(relPath, label, isDir, status) });
   }
   // Merge another branch into this folder (versioned dirs; preselects the target).
   if (isDir && versioned && !opts.noDestructive) {
@@ -1728,7 +1732,9 @@ function batchMenuFor(paths) {
   items.push({ label: `Clear review (${n})`, icon: 'revert', onClick: () => batchReview(files, 'clear') });
   items.push({ separator: true });
   if (unversioned.length) items.push({ label: `Add ${unversioned.length} to SVN`, icon: 'add', onClick: () => batchAdd(unversioned) });
-  const movable = files.filter(f => f.status !== 'deleted' && f.status !== 'missing');
+  // The project-root row ('.') can be neither moved nor deleted.
+  const movable = files.filter(f => f.path !== '.' && f.status !== 'deleted' && f.status !== 'missing');
+  const deletable = files.filter(f => f.path !== '.');
   if (movable.length) items.push({ label: `Move ${movable.length}…`, icon: 'move',
     onClick: () => openMoveModal(movable.map(f => ({ path: f.path, label: f.path.split('/').pop(), isDir: f.isDir, status: f.status }))) });
   items.push({ label: `Update ${n}`, icon: 'update', onClick: () => batchUpdate(files) });
@@ -1736,7 +1742,7 @@ function batchMenuFor(paths) {
   items.push({ separator: true });
   if (added.length) items.push({ label: `Undo Add (${added.length})…`, icon: 'revert', onClick: () => confirmBatchRemoveAdd(added) });
   if (revertable.length) items.push({ label: `Revert ${revertable.length}…`, icon: 'revert', danger: true, onClick: () => confirmBatchRevert(revertable) });
-  items.push({ label: `Delete ${n}…`, icon: 'delete', danger: true, onClick: () => confirmBatchDelete(files) });
+  if (deletable.length) items.push({ label: `Delete ${deletable.length}…`, icon: 'delete', danger: true, onClick: () => confirmBatchDelete(deletable) });
   return items;
 }
 
@@ -2432,15 +2438,18 @@ function openCleanupModal(relPath, label, proj = state.project) {
 }
 
 function confirmRevert(relPath, label, isDir) {
+  // '' (tree root node) reverts the whole working copy; '.' (the project-root
+  // row) reverts only the root's own properties — the server runs --depth empty.
   const scope = relPath === ''
     ? 'the entire working copy'
+    : relPath === '.' ? 'the project root’s own properties (e.g. svn:ignore). Files and folders under it are not touched'
     : isDir ? `the folder <b>${esc(label)}</b> and everything under it` : `<b>${esc(label)}</b>`;
   const overlay = document.createElement('div');
   overlay.className = 'modal-overlay';
   overlay.innerHTML = `
     <div class="modal">
       <h3>Revert changes?</h3>
-      <div class="mpath">${esc(relPath || state.project.name)}</div>
+      <div class="mpath">${esc(relPath && relPath !== '.' ? relPath : state.project.name)}</div>
       <p class="warn-text">This discards all local changes to ${scope} and cannot be undone.
       (Unversioned files are left in place.)</p>
       <div class="macts">
@@ -2540,6 +2549,7 @@ function moveSrcFromFile(f) {
 // itself, and not into that folder's own subtree. ('' = working-copy root.)
 function canMoveInto(destRel, sources) {
   if (!sources || !sources.length) return false;
+  if (destRel === '.') return false;   // project-root row — drop on the tree's root node instead
   for (const s of sources) {
     const srcParent = s.path.includes('/') ? s.path.slice(0, s.path.lastIndexOf('/')) : '';
     if (destRel === srcParent) return false;                       // already there
@@ -2964,7 +2974,7 @@ function renderVisibleRows(force = false) {
             : `<button class="rv-approve" data-approve title="Approve">✓ Approve</button><button class="rv-reject" data-reject title="Reject with note">✕</button>`}
         </span>
         <span class="st st-${f.status}"><span class="st-char">${STATUS_CHAR[f.status] || '?'}</span><span class="row-spin spinner"></span>${rowActionBtn(f)}</span>
-        <span class="fname">${esc(relName(f))}${f.isDir ? '<span class="dim">/</span>' : ''}${offRev ? ` <span class="rev">r${f.revision}</span>` : ''}<span class="eolb"></span></span>
+        <span class="fname">${f.path === '.' ? '.<span class="dim"> (project root)</span>' : esc(relName(f)) + (f.isDir ? '<span class="dim">/</span>' : '')}${offRev ? ` <span class="rev">r${f.revision}</span>` : ''}<span class="eolb"></span></span>
         <span class="fdir">${esc(relDir(f))}</span>
         <span class="fmod">${fmtMtime(f.mtime)}</span>
       </div>`);
@@ -3030,7 +3040,7 @@ function renderVisibleRows(force = false) {
       ? [...state.selPaths].map(p => state.files.find(x => x.path === p)).filter(Boolean)
       : [f];
     dragSources = picked
-      .filter(x => x.status !== 'deleted' && x.status !== 'missing')
+      .filter(x => x.path !== '.' && x.status !== 'deleted' && x.status !== 'missing')
       .map(moveSrcFromFile);
     if (!dragSources.length) { e.preventDefault(); return; }
     e.dataTransfer.effectAllowed = 'move';

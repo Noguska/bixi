@@ -428,9 +428,17 @@ function svn_status(string $path, bool $includeIgnored = false, bool $includeUnm
     $files = [];
     foreach ($xml->target->entry ?? [] as $entry) {
         $rel = norm_path((string)$entry['path']);
-        if ($rel === '.' || $rel === '') continue;
+        if ($rel === '') continue;
         $item = (string)$entry->{'wc-status'}['item'];
         $props = (string)$entry->{'wc-status'}['props'];
+        // The project root ('.') is listed only for its own property edits (a new
+        // svn:ignore on the root, say) — those are committable like any other
+        // change. Whatever else svn reports for the root describes the tree as a
+        // whole, which the rows beneath it already cover.
+        if ($rel === '.') {
+            if ($props !== 'modified' && $props !== 'conflicted') continue;
+            $item = 'modified';
+        }
         if (isset($skip[$item])) {
             // property-only changes still count as modified
             if ($props === 'modified' || $props === 'conflicted') $item = 'modified';
@@ -900,10 +908,12 @@ function svn_update(string $projectPath, string $target): string {
 /**
  * Revert local changes for a path (recursively for directories).
  * $target is a repo-relative path or '.' for the whole working copy.
+ * $depth 'empty' reverts only the target node itself (a directory's own
+ * property edits), leaving everything beneath it alone.
  * Note: revert never deletes unversioned files. Returns svn output text.
  */
-function svn_revert(string $projectPath, string $target): string {
-    $r = svn_run(['revert', '--depth', 'infinity', '--', $target], $projectPath);
+function svn_revert(string $projectPath, string $target, string $depth = 'infinity'): string {
+    $r = svn_run(['revert', '--depth', $depth, '--', $target], $projectPath);
     if ($r['code'] !== 0) fail('svn revert failed: ' . trim($r['err']), 500);
     return trim($r['out']);
 }

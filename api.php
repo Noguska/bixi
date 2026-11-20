@@ -496,9 +496,12 @@ switch ($action) {
 
     case 'revert': {
         $project = project_get(req_str('id'));
-        $rel = req_str('path', '');               // '' = whole working copy
+        // '' = whole working copy (the tree's root node). '.' is the project-root
+        // *row*, which stands for the root's own property edits only — reverting
+        // that row must never sweep up every pending change beneath it.
+        $rel = req_str('path', '');
         $target = $rel === '' ? '.' : safe_rel_path($rel);
-        $output = svn_revert($project['path'], $target);
+        $output = svn_revert($project['path'], $target, $rel === '.' ? 'empty' : 'infinity');
 
         // Drop review entries for anything that's no longer pending after the revert.
         $pendingNow = [];
@@ -523,6 +526,7 @@ switch ($action) {
     case 'delete': {
         $project = project_get(req_str('id'));
         $rel = safe_rel_path(req_str('path'));
+        if ($rel === '.') fail("The project root can't be deleted.");
         $mode = req_str('mode');                  // 'svn' | 'trash' | 'forever'
         $status = req_str('status', '');          // svn status of the target
         $ignore = !empty(req()['ignore']);        // also add the name to parent svn:ignore
@@ -589,6 +593,7 @@ switch ($action) {
         $sources = [];
         foreach ($paths as $p) {
             $rel = safe_rel_path((string)$p);
+            if ($rel === '.') fail("The project root can't be moved.");
             $sources[] = ['rel' => $rel, 'status' => $pending[$rel] ?? ''];
         }
         $result = svn_move($project['path'], $sources, $dest);
