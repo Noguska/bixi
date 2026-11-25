@@ -326,10 +326,22 @@ switch ($action) {
         foreach ($files as $f) $pending[$f['path']] = $f['status'];
         [$reviews, $pruned] = reviews_purge($project['id'], $project['path'], $pending);
 
+        // Conflicts (rare): what kind each one is, and which rows are the helper files
+        // svn left for it. One extra svn call, made only when there are any.
+        $details = svn_conflict_details($project['path'],
+            array_column(array_filter($files, fn($f) => $f['status'] === 'conflicted'), 'path'));
+        $markers = svn_conflict_markers($details);
+
         foreach ($files as &$f) {
             $entry = $reviews['entries'][$f['path']] ?? null;
             $f['review'] = $entry ? $entry['status'] : null;
             $f['notes'] = $entry['notes'] ?? null;
+            if (isset($f['conflict'])) {
+                $d = $details[$f['path']] ?? null;
+                $f['conflict'] += ['binary' => $d['binary'] ?? false, 'tree' => $d['tree'] ?? null, 'desc' => $d['desc'] ?? ''];
+            } elseif (isset($markers[$f['path']])) {
+                $f['conflictOf'] = $markers[$f['path']];
+            }
         }
         unset($f);
 
@@ -451,6 +463,9 @@ switch ($action) {
         $verdict = req_str('verdict'); // approved | rejected | clear
         $notes = trim(req_str('notes', ''));
         if (!in_array($verdict, ['approved', 'rejected', 'clear'], true)) fail('Invalid verdict');
+        if ($verdict === 'approved' && req_str('svnStatus', '') === 'conflicted') {
+            fail("$rel is in conflict. Resolve it before approving it.", 409);
+        }
 
         $data = reviews_load($project['id']);
         if ($verdict === 'clear') {
@@ -501,6 +516,13 @@ switch ($action) {
         // that row must never sweep up every pending change beneath it.
         $rel = req_str('path', '');
         $target = $rel === '' ? '.' : safe_rel_path($rel);
+        // Reverting a conflicted file deletes its helper files, so any that were added
+        // to SVN have to be un-added first. (A recursive revert covers them itself.)
+        if ($rel !== '') {
+            foreach (svn_conflict_details($project['path'], [$target]) as $d) {
+                svn_unadd_conflict_files($project['path'], $d['markers']);
+            }
+        }
         $output = svn_revert($project['path'], $target, $rel === '.' ? 'empty' : 'infinity');
 
         // Drop review entries for anything that's no longer pending after the revert.
@@ -509,6 +531,28 @@ switch ($action) {
         reviews_purge($project['id'], $project['path'], $pendingNow);
 
         json_out(['ok' => true, 'output' => $output !== '' ? $output : 'Reverted.']);
+    }
+
+    // ------------------------------------------------------------ conflicts
+
+    case 'resolve': {
+        $project = project_get(req_str('id'));
+        $rel = safe_rel_path(req_str('path'));
+        $output = svn_resolve_conflict($project['path'], $rel, req_str('accept'));
+
+        $pendingNow = [];
+        foreach (svn_status($project['path']) as $f) $pendingNow[$f['path']] = $f['status'];
+        reviews_purge($project['id'], $project['path'], $pendingNow);
+
+        json_out(['ok' => true, 'output' => $output !== '' ? $output : 'Resolved.']);
+    }
+
+    case 'conflict_edit': {
+        $project = project_get(req_str('id'));
+        $rel = safe_rel_path(req_str('path'));
+        $abs = $project['path'] . '/' . $rel;
+        if (!is_file($abs)) fail("File not found: $rel", 404);
+        json_out(['ok' => true, 'tool' => desktop_conflict_edit($abs)]);
     }
 
     // ----------------------------------------------------- add / delete / cleanup
@@ -853,34 +897,54 @@ switch ($action) {
         $force = !empty(req()['force']);      // client confirmed committing despite skipped files
         $paths = [];
         $statuses = [];
-        $skipped = [];   // [{path, reason: 'changed'|'missing'}] — approved but not committable
+        $skipped = [];   // [{path, reason: 'changed'|'missing'|'conflict'|'conflict-file'}] — not committable
 
         // Always take the SVN status fresh, for both paths below. A file's status can
         // change after it was reviewed (an unversioned file gets added, someone else
         // commits it), and the review record's svnStatus is only a snapshot from review
         // time — committing off it would re-`svn add` an already-versioned file.
         $pending = [];
-        foreach (svn_status($project['path']) as $f) $pending[$f['path']] = $f['status'];
+        $conflicted = [];      // paths in conflict
+        $treeDirs = [];        // folders in tree conflict — svn won't commit anything inside one
+        foreach (svn_status($project['path']) as $f) {
+            $pending[$f['path']] = $f['status'];
+            if (!isset($f['conflict'])) continue;
+            $conflicted[] = $f['path'];
+            if ($f['path'] !== '.' && in_array('tree', $f['conflict']['kinds'], true)) $treeDirs[] = $f['path'] . '/';
+        }
+        $markers = svn_conflict_markers(svn_conflict_details($project['path'], $conflicted));
+
+        // One conflicted path makes svn reject the whole commit — and it only says so
+        // after the unversioned files have been `svn add`ed. So leave anything tied up
+        // in a conflict out from the start. Returns the skip reason, or null to commit.
+        $blocked = function (string $rel) use ($pending, $treeDirs, $markers): ?string {
+            if ($pending[$rel] === 'conflicted') return 'conflict';
+            if (isset($markers[$rel])) return 'conflict-file';
+            foreach ($treeDirs as $dir) if (str_starts_with($rel, $dir)) return 'conflict';
+            return null;
+        };
 
         if (is_array($explicit)) {
             // Commit an explicit selection, validated against the current pending set.
             foreach ($explicit as $p) {
                 $rel = safe_rel_path((string)$p);
-                if (!isset($pending[$rel])) {
-                    $skipped[] = ['path' => $rel, 'reason' => 'missing'];
+                $why = isset($pending[$rel]) ? $blocked((string)$rel) : 'missing';
+                if ($why !== null) {
+                    $skipped[] = ['path' => $rel, 'reason' => $why];
                     continue;
                 }
                 $paths[] = $rel;
                 $statuses[$rel] = $pending[$rel];
             }
-            if (!$paths) fail('Nothing to commit: none of the selected files are still pending.');
+            if (!$paths) fail('Nothing to commit: every selected file is in conflict or no longer pending.');
         } else {
             // Commit exactly the currently-approved, still-unchanged files.
             $data = reviews_load($project['id']);
             foreach ($data['entries'] as $rel => $entry) {
                 if ($entry['status'] !== 'approved') continue;
-                if (!isset($pending[$rel])) {
-                    $skipped[] = ['path' => $rel, 'reason' => 'missing'];
+                $why = isset($pending[$rel]) ? $blocked((string)$rel) : 'missing';
+                if ($why !== null) {
+                    $skipped[] = ['path' => $rel, 'reason' => $why];
                     continue;
                 }
                 // Deliberately the full hash, not review_entry_matches()'s size+mtime
@@ -894,7 +958,7 @@ switch ($action) {
                 $statuses[$rel] = $pending[$rel];
             }
             if (!$paths) fail('Nothing to commit: no valid approved files' .
-                ($skipped ? ' (' . count($skipped) . ' no longer pending or changed since approval)' : ''));
+                ($skipped ? ' (' . count($skipped) . ' in conflict, no longer pending, or changed since approval)' : ''));
         }
 
         // The user's view of the approved set can be stale — a file edited after

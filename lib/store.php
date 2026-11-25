@@ -232,8 +232,10 @@ function review_entry_matches(array $entry, string $absFile): bool {
 }
 
 /**
- * Purge review entries that are stale (file content changed since review)
- * or no longer needed (path is no longer SVN-pending). $pending is a map of
+ * Purge review entries that are stale (file content changed since review),
+ * no longer needed (path is no longer SVN-pending), or approvals of something now
+ * in conflict — what was approved isn't what a resolved file would commit.
+ * $pending is a map of
  * relpath => svn status for everything currently pending.
  * Returns [data, prunedCount].
  */
@@ -246,6 +248,8 @@ function reviews_purge(string $projectId, string $projectPath, array $pending): 
             $drop = true; // committed, reverted, or otherwise no longer pending
         } elseif (!review_entry_matches($entry, $projectPath . '/' . $rel)) {
             $drop = true; // file changed since it was reviewed
+        } elseif ($pending[$rel] === 'conflicted' && $entry['status'] === 'approved') {
+            $drop = true; // can't be committed until it's resolved, then needs a fresh look
         }
         if ($drop) { unset($data['entries'][$rel]); $pruned++; }
     }

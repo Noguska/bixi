@@ -399,6 +399,13 @@ function svn_remote_revision(string $path): ?int {
  * base revision of the entry (null for unversioned/added items that have no base
  * revision yet); `mtime` is filemtime() (null for deleted/missing files).
  *
+ * A row in conflict has status 'conflicted' whatever the kind of conflict, plus
+ * 'conflict' => ['kinds' => list of 'tree'|'text'|'prop', 'item' => the status it
+ * would have otherwise]. SVN itself only reports *text* conflicts as the item status:
+ * a tree conflict is a flag beside some other status, so a file that clashed with an
+ * update would pass for a plain 'deleted' row — and approving that row would mean
+ * committing the deletion.
+ *
  * $soft returns null instead of failing the whole request when svn errors — for
  * batch callers (the dashboard sweep) where one broken working copy must not take
  * the other projects' results down with it.
@@ -431,34 +438,39 @@ function svn_status(string $path, bool $includeIgnored = false, bool $includeUnm
         if ($rel === '') continue;
         $item = (string)$entry->{'wc-status'}['item'];
         $props = (string)$entry->{'wc-status'}['props'];
+        $kinds = [];
+        if ((string)$entry->{'wc-status'}['tree-conflicted'] === 'true') $kinds[] = 'tree';
+        if ($item === 'conflicted')  { $kinds[] = 'text'; $item = 'modified'; }
+        if ($props === 'conflicted') { $kinds[] = 'prop'; $props = 'modified'; }
         // The project root ('.') is listed only for its own property edits (a new
         // svn:ignore on the root, say) — those are committable like any other
         // change. Whatever else svn reports for the root describes the tree as a
-        // whole, which the rows beneath it already cover.
+        // whole, which the rows beneath it already cover. (A conflict on the root
+        // itself is listed too: it has to be resolvable from somewhere.)
         if ($rel === '.') {
-            if ($props !== 'modified' && $props !== 'conflicted') continue;
+            if ($props !== 'modified' && !$kinds) continue;
             $item = 'modified';
         }
-        if (isset($skip[$item])) {
+        if (isset($skip[$item]) && !$kinds) {
             // property-only changes still count as modified
-            if ($props === 'modified' || $props === 'conflicted') $item = 'modified';
+            if ($props === 'modified') $item = 'modified';
             else continue;
         }
-        // A surfaced 'normal' entry (verbose mode) is either a property-only change
-        // (→ modified) or a truly-unchanged file (→ unmodified).
-        if ($item === 'normal') {
-            $item = ($props === 'modified' || $props === 'conflicted') ? 'modified' : 'unmodified';
-        }
+        // A surfaced 'normal' entry (verbose mode, or a conflict) is either a
+        // property-only change (→ modified) or a truly-unchanged file (→ unmodified).
+        if ($item === 'normal') $item = $props === 'modified' ? 'modified' : 'unmodified';
         $abs = $path . '/' . $rel;
         $rev = (string)$entry->{'wc-status'}['revision'];
-        $files[] = [
+        $row = [
             'path' => $rel,
-            'status' => $item,            // modified|added|deleted|unversioned|missing|replaced|conflicted
+            'status' => $kinds ? 'conflicted' : $item,   // modified|added|deleted|unversioned|missing|replaced|conflicted
             'isDir' => is_dir($abs),
             // base revision; '-1'/''/non-numeric (unversioned, added) => null
             'revision' => ctype_digit($rev) && $rev !== '0' ? (int)$rev : null,
             'mtime' => ($mt = @filemtime($abs)) !== false ? $mt : null,
         ];
+        if ($kinds) $row['conflict'] = ['kinds' => $kinds, 'item' => $item];
+        $files[] = $row;
     }
     // svn never descends into an unversioned directory — it reports only the dir
     // itself as '?'. Expand each one ourselves so its (non-ignored) files and
@@ -910,11 +922,199 @@ function svn_update(string $projectPath, string $target): string {
  * $target is a repo-relative path or '.' for the whole working copy.
  * $depth 'empty' reverts only the target node itself (a directory's own
  * property edits), leaving everything beneath it alone.
- * Note: revert never deletes unversioned files. Returns svn output text.
+ * Note: revert leaves unversioned files alone, EXCEPT one caught in a tree conflict —
+ * a local file an incoming one collided with is overwritten by the repository's.
+ * Returns svn output text.
  */
 function svn_revert(string $projectPath, string $target, string $depth = 'infinity'): string {
-    $r = svn_run(['revert', '--depth', $depth, '--', $target], $projectPath);
+    $r = svn_run(['revert', '--depth', $depth, '--', svn_peg($target)], $projectPath);
     if ($r['code'] !== 0) fail('svn revert failed: ' . trim($r['err']), 500);
+    return trim($r['out']);
+}
+
+// ------------------------------------------------------------------ conflicts
+
+/**
+ * Escape a working-copy path for the svn command line: svn reads a trailing '@...'
+ * as a peg revision, so a name with an '@' in it needs an empty peg appended.
+ */
+function svn_peg(string $rel): string {
+    return strpos($rel, '@') === false ? $rel : $rel . '@';
+}
+
+/**
+ * What svn knows about each conflicted path, keyed by repo-relative path:
+ *   'text'    => bool, 'prop' => bool   kinds of conflict on the node itself
+ *   'binary'  => bool                   a text conflict svn can't merge by lines
+ *   'tree'    => null | ['operation' => 'update'|'switch'|'merge', 'reason' => string,
+ *                        'action' => string, 'kind' => 'file'|'dir', 'same' => bool]
+ *   'desc'    => svn's own wording for a tree conflict ('' otherwise)
+ *   'markers' => repo-relative paths of the helper files svn left for it
+ * Paths that aren't in conflict are absent from the result.
+ *
+ * 'same' is true when an unversioned local file that collided with an incoming one
+ * already has exactly the repository's content, so taking that copy loses nothing.
+ *
+ * One `svn info` per batch of paths, and only for paths already known to be in
+ * conflict — listing a working copy with no conflicts never gets here.
+ */
+function svn_conflict_details(string $projectPath, array $rels): array {
+    $out = [];
+    foreach (array_chunk(array_values($rels), 80) as $chunk) {
+        // svn exits non-zero if any one path is unknown, but still reports the rest.
+        $r = svn_run(array_merge(['info', '--xml', '--'], array_map('svn_peg', $chunk)), $projectPath);
+        $xml = @simplexml_load_string($r['out']);
+        if ($xml === false) continue;
+        foreach ($xml->entry ?? [] as $e) {
+            $rel = norm_path((string)$e['path']);
+            $abs = $projectPath . '/' . $rel;
+            $isDir = (string)$e['kind'] === 'dir';
+            $d = ['text' => false, 'prop' => false, 'binary' => false, 'tree' => null, 'desc' => '', 'markers' => []];
+            // Helper files sit beside a conflicted file, or inside a conflicted folder.
+            $inDir = $isDir ? $rel : dirname($rel);
+            $prefix = $inDir === '.' ? '' : $inDir . '/';
+            $mark = function (string $file) use (&$d, $prefix): void {
+                if ($file !== '') $d['markers'][$prefix . basename(norm_path($file))] = true;
+            };
+            foreach ($e->conflict ?? [] as $c) {
+                if ((string)$c['type'] === 'property') {
+                    $d['prop'] = true;
+                    $mark((string)$c->{'prop-file'});
+                    // With a text conflict on the same file svn names the wrong file as
+                    // the property one, so add the reject file by its known name too.
+                    if (!$isDir) $mark(basename($rel) . '.prej');
+                } else {
+                    $d['text'] = true;
+                    $d['binary'] = (string)$c->{'prev-wc-file'} === '';   // no .mine: not merged by lines
+                    foreach (['prev-base-file', 'prev-wc-file', 'cur-base-file'] as $k) $mark((string)$c->{$k});
+                }
+            }
+            if (isset($e->{'tree-conflict'}[0])) {
+                $t = $e->{'tree-conflict'}[0];
+                $kind = (string)$t['kind'];
+                if ($kind !== 'dir' && $kind !== 'file') $kind = is_dir($abs) ? 'dir' : 'file';
+                $base = (string)($e->{'wc-info'}->checksum ?? '');   // SHA-1 of the repository's copy
+                $d['tree'] = [
+                    'operation' => (string)$t['operation'],
+                    'reason' => (string)$t['reason'],
+                    'action' => (string)$t['action'],
+                    'kind' => $kind,
+                    'same' => (string)$t['reason'] === 'unversioned' && $base !== ''
+                        && is_file($abs) && @sha1_file($abs) === $base,
+                ];
+                $d['desc'] = sprintf('local %1$s %2$s, incoming %1$s %3$s upon %4$s', $kind,
+                    (string)$t['reason'], (string)$t['action'], (string)$t['operation']);
+            }
+            if (!$d['text'] && !$d['prop'] && !$d['tree']) continue;
+            unset($d['markers'][$rel]);
+            $d['markers'] = array_keys($d['markers']);
+            $out[$rel] = $d;
+        }
+    }
+    return $out;
+}
+
+/**
+ * Map of helper file => the conflicted path it belongs to, for a set of details from
+ * svn_conflict_details(). These (.mine, .rN, .merge-left.rN, .prej …) are svn's own
+ * scratch files: they go away when the conflict is resolved and never belong in a commit.
+ */
+function svn_conflict_markers(array $details): array {
+    $map = [];
+    foreach ($details as $rel => $d) {
+        foreach ($d['markers'] as $m) $map[$m] = (string)$rel;
+    }
+    return $map;
+}
+
+/**
+ * Un-schedule any of a conflict's helper files that got `svn add`ed. Resolving (or
+ * reverting) the conflict deletes them from disk, which would leave each one behind
+ * as a 'missing' add.
+ */
+function svn_unadd_conflict_files(string $projectPath, array $markers): void {
+    if (!$markers) return;
+    // The unversioned ones (normally all of them) just draw a warning.
+    $r = svn_run(array_merge(['info', '--xml', '--'], array_map('svn_peg', $markers)), $projectPath);
+    $xml = @simplexml_load_string($r['out']);
+    if ($xml === false) return;
+    $added = [];
+    foreach ($xml->entry ?? [] as $e) {
+        if ((string)($e->{'wc-info'}->schedule ?? '') === 'add') $added[] = svn_peg(norm_path((string)$e['path']));
+    }
+    if (!$added) return;
+    $r = svn_run(array_merge(['revert', '--'], $added), $projectPath);
+    if ($r['code'] !== 0) fail('Could not undo the add of the conflict helper files: ' . trim($r['err']), 500);
+}
+
+/** 1-based line number of the first conflict marker svn left in a file, or 0 if none. */
+function conflict_marker_line(string $abs): int {
+    $text = (string)@file_get_contents($abs);
+    if (!preg_match('/(?:^|[\r\n])(?:<{7}|\|{7}|>{7}) /', $text, $m, PREG_OFFSET_CAPTURE)) return 0;
+    $lineStart = $m[0][1] + strspn($m[0][0], "\r\n");
+    return preg_match_all('/\r\n|\r|\n/', substr($text, 0, $lineStart)) + 1;
+}
+
+/** Choices for a text or property conflict, passed straight to `svn resolve --accept`. */
+const RESOLVE_ACCEPT = ['working', 'mine-full', 'theirs-full', 'mine-conflict', 'theirs-conflict'];
+
+/**
+ * Choices for a tree conflict, where `svn resolve` itself only takes 'working':
+ *   working       mark resolved, leaving the working copy exactly as it is now
+ *   repo          revert the item — the repository's side wins (after a merge: this
+ *                 branch's committed version) and the local copy is discarded
+ *   keep-content  a local file collided with an incoming one: track the repository's
+ *                 file but keep the local contents, as an ordinary edit of it
+ */
+const RESOLVE_TREE = ['working', 'repo', 'keep-content'];
+
+/** Does 'keep-content' apply? Only where a local *file* met an incoming add of the same name. */
+function conflict_can_keep_content(array $tree, string $abs): bool {
+    return $tree['operation'] !== 'merge' && $tree['action'] === 'add'
+        && in_array($tree['reason'], ['unversioned', 'add'], true) && is_file($abs);
+}
+
+/** Resolve one conflicted path. Returns output text for the user. */
+function svn_resolve_conflict(string $projectPath, string $rel, string $accept): string {
+    $abs = $projectPath . '/' . $rel;
+    $d = svn_conflict_details($projectPath, [$rel])[$rel] ?? null;
+    if ($d === null) fail("$rel is no longer in conflict. Refresh the list.", 409);
+    if (!in_array($accept, $d['tree'] ? RESOLVE_TREE : RESOLVE_ACCEPT, true)
+        || ($accept === 'keep-content' && !conflict_can_keep_content($d['tree'], $abs))) {
+        fail('That choice does not apply to this kind of conflict.');
+    }
+    if ($accept === 'working' && $d['text'] && !$d['binary'] && ($line = conflict_marker_line($abs))) {
+        fail("$rel still has conflict markers in it (the first is on line $line). Edit them out, "
+            . 'or choose Use Mine or Use Theirs instead.', 409);
+    }
+
+    svn_unadd_conflict_files($projectPath, $d['markers']);
+
+    if ($accept === 'repo') return svn_revert($projectPath, $rel);
+
+    if ($accept === 'keep-content') {
+        // The revert overwrites the local file, so its contents wait in a temp copy.
+        $keep = tempnam(sys_get_temp_dir(), 'svnkeep');
+        if ($keep === false || !@copy($abs, $keep)) fail("Could not back up $rel before resolving it.", 500);
+        $r = svn_run(['revert', '--', svn_peg($rel)], $projectPath);
+        if ($r['code'] !== 0) {
+            @unlink($keep);
+            fail('svn revert failed: ' . trim($r['err']), 500);
+        }
+        if (!@copy($keep, $abs)) {
+            fail("$rel was resolved, but your copy could not be put back. It is saved at $keep", 500);
+        }
+        @unlink($keep);
+        return "Kept your copy of $rel.";
+    }
+
+    $r = svn_run(['resolve', '--accept', $accept, '--', svn_peg($rel)], $projectPath);
+    if ($r['code'] !== 0) {
+        fail(strpos($r['err'], 'W195024') !== false
+            ? "SVN can't apply that choice to $rel."
+                . ($d['binary'] ? ' It is a binary file, so only a whole-file choice works.' : '')
+            : 'svn resolve failed: ' . trim($r['err']), 500);
+    }
     return trim($r['out']);
 }
 

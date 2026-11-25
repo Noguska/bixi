@@ -13,16 +13,22 @@ const STATUS_COLORS = {
   modified: 'var(--amber)', added: 'var(--green)', replaced: 'var(--green)',
   deleted: 'var(--red)', missing: 'var(--red)', conflicted: 'var(--red)', unversioned: 'var(--blue)',
 };
-// Statuses with something for `svn revert` to undo. Unversioned/ignored aren't
-// under version control; unmodified has no local change — none are revertable.
-const REVERTABLE = new Set(['modified', 'added', 'deleted', 'missing', 'replaced', 'conflicted']);
+// Statuses that get a one-click Revert on their row. Unversioned/ignored aren't
+// under version control; unmodified has no local change. Conflicted rows get Resolve
+// instead: a revert there throws away the whole local side (it's still in the menu).
+const REVERTABLE = new Set(['modified', 'added', 'deleted', 'missing', 'replaced']);
+// Why the server left a file out of a commit.
+const SKIP_REASONS = {
+  changed: 'changed since approval', missing: 'no longer pending',
+  conflict: 'in conflict', 'conflict-file': 'SVN conflict file',
+};
 
 const state = {
   view: 'dashboard',
   projects: [],
   project: null,
   rootRevision: null,   // working-copy root base revision
-  files: [],            // [{path, status, isDir, revision, review, notes}]
+  files: [],            // [{path, status, isDir, revision, review, notes, conflict?, conflictOf?}]
   dirs: [],             // all working-copy directory paths (for the tree, incl. change-free ones)
   selectedDir: '',      // '' = project root
   expandedDirs: new Set(['']),
@@ -193,6 +199,7 @@ const OP_LABELS = {
   status: 'Refreshing status…', dirs: 'Loading folders…', commit_stats: 'Loading commit stats…', diff: 'Loading diff…',
   eol_info: 'Checking line endings…', eol_scan: 'Scanning line endings…', eol_fix: 'Fixing line endings…',
   commit: 'Committing…', revert: 'Reverting…', update: 'Updating from SVN…', update_check: 'Checking for updates…',
+  resolve: 'Resolving conflict…', conflict_edit: 'Opening conflict editor…',
   add: 'Adding to SVN…', delete: 'Deleting…', move: 'Moving…', cleanup: 'Running svn cleanup…', review: 'Saving review…',
   log: 'Loading history…', revdiff: 'Loading revision diff…',
   extdiff: 'Opening diff in TortoiseSVN…', open_path: 'Opening file…', reveal: 'Revealing in Explorer…',
@@ -294,6 +301,7 @@ const ICONS = {
   folder:  '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
   up:      '<path d="M12 19V5"/><path d="M5 12l7-7 7 7"/>',
   move:    '<path d="M21 11V9a2 2 0 0 0-2-2h-6l-2-2H5a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h6"/><path d="M14 16h7"/><path d="M18 13l3 3-3 3"/>',
+  resolve: '<path d="M12 3 2 20h20Z"/><path d="M12 10v4"/><path d="M12 17v.01"/>',
   lock:    '<rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>',
   edit:    '<path d="M17 3a2.83 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/>',
   recheck: '<path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/>',
@@ -1651,13 +1659,18 @@ function copyMenu(relPath) {
 }
 
 function menuFor(relPath, label, isDir, status, opts = {}) {
+  const row = opts.review || state.files.find(x => x.path === relPath);
+  if (row && row.conflictOf) return conflictFileMenu(row, label);
+  const inConflict = status === 'conflicted';
   const inRepo = status !== 'unversioned' && status !== 'added' && status !== 'ignored';
-  const onDisk = status !== 'deleted' && status !== 'missing'; // the file still exists
+  // the file still exists
+  const onDisk = inConflict ? !!row && row.mtime != null : status !== 'deleted' && status !== 'missing';
   const items = [];
+  if (inConflict && row && !opts.noDestructive) items.push(resolveItem(row), { separator: true });
   // Review verdict actions (file rows only) — same as the row's ✓ / ✕ / ↺ buttons.
   const rf = opts.review;
   if (rf) {
-    items.push({ label: 'Approve', icon: 'add', onClick: () => setReview(rf, 'approved') });
+    if (!blockReason(rf)) items.push({ label: 'Approve', icon: 'add', onClick: () => setReview(rf, 'approved') });
     items.push({ label: 'Reject…', icon: 'delete', danger: true, onClick: () => openRejectModal(rf) });
     if (rf.review) items.push({ label: 'Clear review', icon: 'revert', onClick: () => setReview(rf, 'clear') });
     items.push({ separator: true });
@@ -1672,7 +1685,7 @@ function menuFor(relPath, label, isDir, status, opts = {}) {
   const isRoot = relPath === '' || relPath === '.';
   // Move into another folder (svn move for versioned items, disk move otherwise).
   // Not for the project root or items with no working file to relocate.
-  const movable = !isRoot && status !== 'deleted' && status !== 'missing';
+  const movable = !isRoot && !inConflict && status !== 'deleted' && status !== 'missing';
   if (movable && !opts.noDestructive) {
     items.push({ label: 'Move To…', icon: 'move',
       onClick: () => openMoveModal([{ path: relPath, label, isDir, status }]) });
@@ -1721,20 +1734,38 @@ function menuFor(relPath, label, isDir, status, opts = {}) {
 function batchMenuFor(paths) {
   const files = paths.map(p => state.files.find(x => x.path === p)).filter(Boolean);
   const n = files.length;
-  const unversioned = files.filter(f => f.status === 'unversioned');
+  const approvable = files.filter(f => !blockReason(f));
+  // Tree conflicts need a decision each, so only the others can be resolved together.
+  const resolvable = files.filter(f => f.status === 'conflicted' && !isTreeConflict(f));
+  const unversioned = files.filter(f => f.status === 'unversioned' && !f.conflictOf);
   const added = files.filter(f => f.status === 'added');
   // Reverting an added item only undoes the scheduled add (see confirmRemoveAdd),
   // so it gets its own "Undo Add" entry below; keep it out of the destructive Revert.
   const revertable = files.filter(f => f.status !== 'unversioned' && f.status !== 'ignored' && f.status !== 'added');
   const items = [];
-  items.push({ label: `Approve ${n}`, icon: 'add', onClick: () => batchReview(files, 'approved') });
+  if (resolvable.length) {
+    const use = (label, accept, list = resolvable) => ({ label, onClick: () => confirmResolve(list, accept) });
+    const byLine = resolvable.filter(f => !f.conflict.binary);   // a binary file has no lines to pick
+    items.push({ label: `Resolve ${resolvable.length}`, icon: 'resolve', submenu: [
+      ...(byLine.length ? [
+        use('Use Mine (conflicting lines)…', 'mine-conflict', byLine),
+        use('Use Theirs (conflicting lines)…', 'theirs-conflict', byLine),
+        { separator: true },
+      ] : []),
+      use('Use Mine (whole file)…', 'mine-full'),
+      use('Use Theirs (whole file)…', 'theirs-full'),
+      { separator: true },
+      { label: 'Mark as Resolved', onClick: () => resolveConflicts(resolvable, 'working') },
+    ] }, { separator: true });
+  }
+  if (approvable.length) items.push({ label: `Approve ${approvable.length}`, icon: 'add', onClick: () => batchReview(approvable, 'approved') });
   items.push({ label: `Reject ${n}…`, icon: 'delete', danger: true, onClick: () => openBatchRejectModal(files) });
   items.push({ label: `Clear review (${n})`, icon: 'revert', onClick: () => batchReview(files, 'clear') });
   items.push({ separator: true });
   if (unversioned.length) items.push({ label: `Add ${unversioned.length} to SVN`, icon: 'add', onClick: () => batchAdd(unversioned) });
   // The project-root row ('.') can be neither moved nor deleted.
-  const movable = files.filter(f => f.path !== '.' && f.status !== 'deleted' && f.status !== 'missing');
-  const deletable = files.filter(f => f.path !== '.');
+  const movable = files.filter(f => f.path !== '.' && !blockReason(f) && f.status !== 'deleted' && f.status !== 'missing');
+  const deletable = files.filter(f => f.path !== '.' && !f.conflictOf);
   if (movable.length) items.push({ label: `Move ${movable.length}…`, icon: 'move',
     onClick: () => openMoveModal(movable.map(f => ({ path: f.path, label: f.path.split('/').pop(), isDir: f.isDir, status: f.status }))) });
   items.push({ label: `Update ${n}`, icon: 'update', onClick: () => batchUpdate(files) });
@@ -1839,7 +1870,7 @@ function confirmBatchRevert(files) {
       <h3>Revert ${files.length} item(s)?</h3>
       <div class="mpath">${esc(files.length)} selected item(s)</div>
       <p class="warn-text">This discards all local changes to the selected item(s) and cannot be undone.
-      (Unversioned files are left in place.)</p>
+      ${revertNote(files)}</p>
       <div class="macts">
         <button class="btn" id="brv-cancel">Cancel</button>
         <button class="btn danger" id="brv-confirm">Revert ${files.length}</button>
@@ -2451,7 +2482,7 @@ function confirmRevert(relPath, label, isDir) {
       <h3>Revert changes?</h3>
       <div class="mpath">${esc(relPath && relPath !== '.' ? relPath : state.project.name)}</div>
       <p class="warn-text">This discards all local changes to ${scope} and cannot be undone.
-      (Unversioned files are left in place.)</p>
+      ${revertNote(state.files.filter(f => relPath === '' || f.path === relPath || f.path.startsWith(relPath + '/')))}</p>
       <div class="macts">
         <button class="btn" id="rv-cancel">Cancel</button>
         <button class="btn danger" id="rv-confirm">Revert</button>
@@ -2480,6 +2511,237 @@ function confirmRevert(relPath, label, isDir) {
     } finally {
       setPathBusy(relPath, false); unlockUI();
     }
+  };
+}
+
+// --------------------------------------------------------------- conflicts
+
+const isTreeConflict = f => !!f.conflict && f.conflict.kinds.includes('tree');
+
+// Why a row can't be approved, moved or committed right now ('' = it can).
+function blockReason(f) {
+  if (f.status === 'conflicted') return 'It is in conflict. Resolve it first.';
+  if (f.conflictOf) return `SVN made this file for the conflict in ${f.conflictOf.split('/').pop()}, and removes it when that is resolved.`;
+  return '';
+}
+
+// One line on what clashed, for tooltips and the review panel.
+function conflictSummary(f) {
+  const c = f.conflict || { kinds: [] };
+  const parts = [];
+  if (c.kinds.includes('tree')) parts.push(c.desc || 'the incoming change doesn’t fit what is here');
+  if (c.kinds.includes('text')) parts.push(c.binary ? 'both sides changed this binary file' : 'both sides changed the same lines');
+  if (c.kinds.includes('prop')) parts.push('both sides changed the same SVN property');
+  return parts.join('; ');
+}
+
+// Extra line for the Revert dialogs. A revert leaves unversioned files alone, except
+// one caught in a tree conflict: svn overwrites or deletes that local copy.
+function revertNote(files) {
+  const tree = files.filter(isTreeConflict);
+  return tree.length
+    ? `<b>The local copy of anything in a tree conflict is overwritten or deleted</b>, even if SVN
+       never tracked it: ${tree.slice(0, 5).map(f => esc(f.path)).join(', ')}${tree.length > 5 ? ` and ${tree.length - 5} more` : ''}.`
+    : '(Unversioned files are left in place.)';
+}
+
+// Context menu for one of svn's own conflict helper files (.mine, .rN, .prej …): it
+// can't be reviewed or added, so offer the conflict it belongs to instead.
+function conflictFileMenu(f, label) {
+  const items = [];
+  const owner = state.files.find(x => x.path === f.conflictOf);
+  if (owner) items.push({ ...resolveItem(owner), label: `Resolve ${relName(owner)}` }, { separator: true });
+  if (f.review) items.push({ label: 'Clear review', icon: 'revert', onClick: () => setReview(f, 'clear') });
+  if (f.mtime != null) items.push({ label: 'Open', icon: 'open', onClick: () => openPath(f.path, label) });
+  items.push({ label: 'Open in Explorer', icon: 'explorer', onClick: () => revealInExplorer(f.path, label) });
+  items.push(copyMenu(f.path));
+  if (f.status === 'added') items.push({ label: 'Undo Add…', icon: 'revert', onClick: () => confirmRemoveAdd(f.path, label, false) });
+  return items;
+}
+
+// The menu entry for a conflicted row: a submenu of choices, or the dialog for a tree
+// conflict (where "mine" and "theirs" don't say what would actually happen).
+function resolveItem(f) {
+  return isTreeConflict(f)
+    ? { label: 'Resolve…', icon: 'resolve', onClick: () => openTreeConflictModal(f) }
+    : { label: 'Resolve', icon: 'resolve', submenu: resolveChoices(f) };
+}
+
+function resolveChoices(f) {
+  const c = f.conflict;
+  const use = (label, accept) => ({ label, onClick: () => confirmResolve([f], accept) });
+  const items = [];
+  if (!c.kinds.includes('text')) {
+    items.push(use('Use Mine (property)…', 'mine-conflict'), use('Use Theirs (property)…', 'theirs-conflict'));
+  } else if (c.binary) {
+    items.push(use('Use Mine…', 'mine-full'), use('Use Theirs…', 'theirs-full'));
+  } else {
+    items.push({ label: 'Edit Conflict…', onClick: () => editConflict(f) }, { separator: true },
+      use('Use Mine (conflicting lines)…', 'mine-conflict'), use('Use Theirs (conflicting lines)…', 'theirs-conflict'),
+      { separator: true },
+      use('Use Mine (whole file)…', 'mine-full'), use('Use Theirs (whole file)…', 'theirs-full'));
+  }
+  items.push({ separator: true }, { label: 'Mark as Resolved', onClick: () => resolveConflicts([f], 'working') });
+  return items;
+}
+
+// The Resolve button on a row or in the review panel.
+function openResolve(f, btn) {
+  if (isTreeConflict(f)) return openTreeConflictModal(f);
+  const r = btn.getBoundingClientRect();
+  openContextMenu(r.left, r.bottom + 2, resolveChoices(f));
+}
+
+async function editConflict(f) {
+  await runFileOp(f.path, async () => {
+    try {
+      const d = await api('conflict_edit', { id: state.project.id, path: f.path });
+      toast(d.tool === 'tortoise'
+        ? `Opened ${relName(f)} in TortoiseSVN’s conflict editor.\nRefresh when you’re done.`
+        : `Opened ${relName(f)}. Edit out the conflict markers and save, then choose Resolve ▸ Mark as Resolved.`, 'ok');
+    } catch (err) { toast(err.message, 'err'); }
+  });
+}
+
+async function resolveConflicts(files, accept) {
+  if (files.length > 1) {
+    return runBatch(files, 'Resolved', f => api('resolve', { id: state.project.id, path: f.path, accept }));
+  }
+  const f = files[0];
+  await runFileOp(f.path, async () => {
+    try {
+      const data = await api('resolve', { id: state.project.id, path: f.path, accept });
+      toast(data.output, 'ok');
+      state.selPath = null; state.diff = null;
+      await refreshStatus();
+    } catch (err) { toast(err.message, 'err'); }
+  });
+}
+
+// What each choice does to a text (or binary, or property-only) conflict.
+function resolveEffect(files, accept) {
+  const all = test => files.every(test);
+  if (all(f => !f.conflict.kinds.includes('text'))) {
+    return accept.startsWith('mine')
+      ? 'Keeps your value of the conflicting property. The incoming value is dropped.'
+      : 'Takes the incoming value of the conflicting property. <b>Yours is discarded.</b>';
+  }
+  if (all(f => f.conflict.binary)) {
+    return accept.startsWith('mine')
+      ? 'Keeps your copy. The incoming copy is dropped, so committing yours replaces it.'
+      : 'Takes the incoming copy. <b>Yours is discarded</b> and cannot be recovered.';
+  }
+  return {
+    'mine-conflict': 'Where the two sides clash, your lines are kept and the incoming ones are dropped. Incoming changes that merged cleanly stay.',
+    'theirs-conflict': 'Where the two sides clash, the incoming lines are kept and <b>yours are discarded</b>. Your other changes stay. This cannot be undone.',
+    'mine-full': 'Goes back to your whole file. <b>Every incoming change to it is dropped</b>, including the ones that merged cleanly, so committing it undoes them in the repository.',
+    'theirs-full': 'Takes the whole incoming file. <b>All of your changes to it are discarded</b>, including the ones that didn’t conflict. This cannot be undone.',
+  }[accept];
+}
+
+function confirmResolve(files, accept) {
+  const mine = accept.startsWith('mine');
+  const verb = mine ? 'Use Mine' : 'Use Theirs';
+  const overlay = document.createElement('div');
+  overlay.className = 'modal-overlay';
+  overlay.innerHTML = `
+    <div class="modal">
+      <h3>${verb}${files.length > 1 ? ` for ${files.length} items` : ''}?</h3>
+      <div class="mpath">${files.length > 1 ? `${files.length} selected item(s) in conflict` : esc(files[0].path)}</div>
+      <p class="warn-text">${resolveEffect(files, accept)}</p>
+      <div class="macts">
+        <button class="btn" id="rs-cancel">Cancel</button>
+        <button class="btn ${mine ? 'primary' : 'danger'}" id="rs-confirm">${verb}</button>
+      </div>
+    </div>`;
+  document.body.appendChild(overlay);
+  const close = () => { overlay.remove(); document.removeEventListener('keydown', onEsc); };
+  function onEsc(e) { if (e.key === 'Escape') close(); }
+  document.addEventListener('keydown', onEsc);
+  $('#rs-cancel', overlay).onclick = close;
+  overlay.onclick = e => { if (e.target === overlay) close(); };
+  $('#rs-confirm', overlay).onclick = () => { close(); resolveConflicts(files, accept); };
+}
+
+// The choices for a tree conflict, each with what it does on disk and what the next
+// commit would then send. Returns { intro, choices: [{accept, label, detail}] }.
+function treeConflictChoices(f) {
+  const c = f.conflict;
+  const t = c.tree || { operation: '', reason: '', action: '', kind: f.isDir ? 'dir' : 'file', same: false };
+  const what = t.kind === 'dir' ? 'folder' : 'file';
+  const merge = t.operation === 'merge';
+  const op = t.operation || 'incoming change';
+  // Marking it resolved leaves the pending status alone, so that is what gets committed.
+  const sends = {
+    deleted: `The next commit <b>deletes this ${what} from the repository</b>.`,
+    added: `The next commit adds yours to the repository.`,
+    replaced: `The next commit replaces the repository’s ${what} with yours, as a new ${what} without its history.`,
+    modified: 'Your changes to it stay pending, to review and commit.',
+  }[c.item] || 'Nothing is committed for it.';
+  const leave = { accept: 'working', label: 'Leave it as it is', detail: sends };
+
+  if (!merge && t.action === 'add' && (t.reason === 'unversioned' || t.reason === 'add')) {
+    const choices = [];
+    if (t.same) {
+      choices.push({ accept: 'repo', label: 'Use the repository’s copy', detail: 'Your file is identical to it, so nothing is lost.' });
+    } else {
+      if (what === 'file' && f.mtime != null) choices.push({ accept: 'keep-content', label: 'Keep my copy',
+        detail: 'Your contents become an edit of the repository’s file, to review and commit.' });
+      choices.push({ accept: 'repo', label: 'Use the repository’s copy', detail: what === 'file'
+        ? '<b>Your local file is overwritten.</b> This cannot be undone.'
+        : '<b>Files the repository also has are overwritten.</b> Others stay on disk, unversioned. This cannot be undone.' });
+    }
+    return { intro: `The ${op} brought in a ${what} with the same name as one that was already here.`, choices: [...choices, leave] };
+  }
+  if (!merge && t.action === 'delete' && t.reason === 'edit') {
+    return { intro: `You changed this ${what}, and the ${op} deletes it.`, choices: [
+      { ...leave, label: 'Keep mine', detail: c.item === 'added' ? `The next commit adds your ${what} back to the repository.` : sends },
+      { accept: 'repo', label: 'Accept the deletion', detail: `<b>Your ${what} is deleted from disk</b>, with your changes in it. This cannot be undone.` },
+    ] };
+  }
+  if (!merge && t.action === 'edit' && t.reason === 'delete') {
+    return { intro: `You deleted this ${what}, and the ${op} changes it.`, choices: [
+      { accept: 'repo', label: 'Restore the repository’s version', detail: `Cancels your deletion. The ${what} comes back with the incoming changes.` },
+      { ...leave, label: 'Keep my deletion' },
+    ] };
+  }
+  return { intro: `The ${op} doesn’t fit the state of this ${what} here.`, choices: [
+    leave,
+    merge
+      ? { accept: 'repo', label: 'Undo the merge here', detail: 'Goes back to this branch’s committed version. <b>Local changes to it are discarded.</b> This cannot be undone.' }
+      : { accept: 'repo', label: 'Use the repository’s version', detail: '<b>Local changes to it are discarded.</b> This cannot be undone.' },
+  ] };
+}
+
+function openTreeConflictModal(f) {
+  const { intro, choices } = treeConflictChoices(f);
+  const preset = f.conflict.tree && f.conflict.tree.same ? 'repo' : '';   // only when nothing can be lost
+  const overlay = document.createElement('div');
+  overlay.className = 'modal-overlay';
+  overlay.innerHTML = `
+    <div class="modal">
+      <h3>Resolve tree conflict</h3>
+      <div class="mpath">${esc(f.path)}${f.conflict.desc ? `<div class="mnote">SVN: ${esc(f.conflict.desc)}</div>` : ''}</div>
+      <p class="warn-text">${intro}</p>
+      ${choices.map(ch => `
+        <label class="chk"><input type="radio" name="tc-accept" value="${ch.accept}" ${ch.accept === preset ? 'checked' : ''}>
+          <span>${ch.label}<br><em class="tc-detail">${ch.detail}</em></span></label>`).join('')}
+      <div class="macts">
+        <button class="btn" id="tc-cancel">Cancel</button>
+        <button class="btn primary" id="tc-confirm" ${preset ? '' : 'disabled'}>Resolve</button>
+      </div>
+    </div>`;
+  document.body.appendChild(overlay);
+  const close = () => { overlay.remove(); document.removeEventListener('keydown', onEsc); };
+  function onEsc(e) { if (e.key === 'Escape') close(); }
+  document.addEventListener('keydown', onEsc);
+  $('#tc-cancel', overlay).onclick = close;
+  overlay.onclick = e => { if (e.target === overlay) close(); };
+  overlay.onchange = () => { $('#tc-confirm', overlay).disabled = false; };
+  $('#tc-confirm', overlay).onclick = () => {
+    const accept = $('input[name=tc-accept]:checked', overlay).value;
+    close();
+    resolveConflicts([f], accept);
   };
 }
 
@@ -2942,6 +3204,7 @@ function refreshList() {
 // — folder-wide add/revert stays in the right-click menu.)
 function rowActionBtn(f) {
   if (f.isDir) return '';
+  if (f.conflictOf) return '';
   if (f.status === 'unversioned')
     return `<button class="st-act add" data-add title="Add to SVN">${icon('add')}</button>`;
   if (REVERTABLE.has(f.status))
@@ -2967,7 +3230,11 @@ function renderVisibleRows(force = false) {
       <div class="frow ${state.selPaths.has(f.path) ? 'sel' : ''} ${state.busyPaths.has(f.path) ? 'busy' : ''}" data-path="${esc(f.path)}" draggable="true" style="top:${i * ROW_H}px"
            title="${esc(f.path)}${offRev ? '\nRevision ' + f.revision + ' (root is r' + state.rootRevision + ')' : ''}${f.notes ? '\nRejected: ' + esc(f.notes) : ''}">
         <span class="fctl">
-          ${f.review === 'approved'
+          ${f.status === 'conflicted'
+            ? `<button class="rv-chip conflict" data-resolve title="${esc(conflictSummary(f))}">⚠ Resolve</button>`
+            : f.conflictOf
+            ? `<span class="conflict-file" title="${esc(blockReason(f))}">conflict file</span>`
+            : f.review === 'approved'
             ? `<button class="rv-chip approved" data-clear title="Approved — click to un-approve">✓ Approved</button>`
             : f.review === 'rejected'
             ? `<button class="rv-chip rejected" data-clear title="Rejected${f.notes ? ' — ' + esc(f.notes) : ''} — click to clear">✕ Rejected</button>`
@@ -2991,6 +3258,8 @@ function renderVisibleRows(force = false) {
     if (!row) return;
     const f = state.files.find(x => x.path === row.dataset.path);
     if (!f) return;
+    const resolveBtn = e.target.closest('[data-resolve]');
+    if (resolveBtn) return void openResolve(f, resolveBtn);
     if (e.target.closest('[data-approve]')) return void setReview(f, 'approved');
     if (e.target.closest('[data-reject]')) return void openRejectModal(f);
     if (e.target.closest('[data-clear]')) return void setReview(f, 'clear');
@@ -3004,7 +3273,7 @@ function renderVisibleRows(force = false) {
   wrap.ondblclick = e => {
     const row = e.target.closest('.frow');
     if (!row) return;
-    if (e.target.closest('[data-approve],[data-reject],[data-clear]')) return; // don't fire on the approve/reject buttons
+    if (e.target.closest('[data-approve],[data-reject],[data-clear],[data-resolve]')) return; // don't fire on the approve/reject buttons
     const f = state.files.find(x => x.path === row.dataset.path);
     if (!f || f.status === 'unversioned' || f.status === 'added') return; // no base to diff
     extDiff(f.path, relName(f));
@@ -3040,7 +3309,7 @@ function renderVisibleRows(force = false) {
       ? [...state.selPaths].map(p => state.files.find(x => x.path === p)).filter(Boolean)
       : [f];
     dragSources = picked
-      .filter(x => x.path !== '.' && x.status !== 'deleted' && x.status !== 'missing')
+      .filter(x => x.path !== '.' && !blockReason(x) && x.status !== 'deleted' && x.status !== 'missing')
       .map(moveSrcFromFile);
     if (!dragSources.length) { e.preventDefault(); return; }
     e.dataTransfer.effectAllowed = 'move';
@@ -3161,6 +3430,8 @@ async function loadVisibleEol() {
 // ----------------------------------------------------------- review actions
 
 async function setReview(f, verdict, notes = '') {
+  const blocked = verdict === 'approved' && blockReason(f);
+  if (blocked) return void toast(`${relName(f)} can’t be approved. ${blocked}`, 'err');
   try {
     await api('review', {
       id: state.project.id, path: f.path, verdict,
@@ -3347,20 +3618,25 @@ function renderPanelHead() {
     <div class="spacer" style="flex:1"></div>
     <button class="btn sm" id="pv-prev" ${idx <= 0 ? 'disabled' : ''}>↑ Prev</button>
     <button class="btn sm" id="pv-next" ${idx >= state.visible.length - 1 ? 'disabled' : ''}>↓ Next</button>
-    <button class="btn sm ok" id="pv-approve">✓ Approve</button>
+    ${f.status === 'conflicted' ? `<button class="btn sm danger" id="pv-resolve">⚠ Resolve</button>`
+      : f.conflictOf ? '' : `<button class="btn sm ok" id="pv-approve">✓ Approve</button>`}
     <button class="btn sm danger" id="pv-reject">✕ Reject</button>
     <button class="btn sm ghost" id="pv-clear" ${f.review ? '' : 'disabled'}>↺ Clear</button>
     <button class="btn sm ghost" id="pv-close">Close</button>`;
   $('#pv-prev').onclick = () => stepFile(-1);
   $('#pv-next').onclick = () => stepFile(1);
-  $('#pv-approve').onclick = () => setReview(f, 'approved');
+  const apv = $('#pv-approve'); if (apv) apv.onclick = () => setReview(f, 'approved');
+  const rsv = $('#pv-resolve'); if (rsv) rsv.onclick = () => openResolve(f, rsv);
   $('#pv-reject').onclick = () => openRejectModal(f);
   const clr = $('#pv-clear'); if (clr && f.review) clr.onclick = () => setReview(f, 'clear');
   $('#pv-close').onclick = closePanel;
 
   const rejBar = $('#rej-bar');
-  if (rejBar) rejBar.innerHTML = f.review === 'rejected' && f.notes
-    ? `<div class="reject-notes-bar"><b>Rejected:</b> ${esc(f.notes)}</div>` : '';
+  if (rejBar) rejBar.innerHTML = (f.status === 'conflicted'
+      ? `<div class="reject-notes-bar"><b>In conflict:</b> ${esc(conflictSummary(f))}</div>`
+      : f.conflictOf ? `<div class="reject-notes-bar">${esc(blockReason(f))}</div>` : '')
+    + (f.review === 'rejected' && f.notes
+      ? `<div class="reject-notes-bar"><b>Rejected:</b> ${esc(f.notes)}</div>` : '');
 }
 
 function stepFile(dir) {
@@ -3611,7 +3887,7 @@ async function doCommit({ message, paths = null }) {
     data = await api('commit', { ...params, force: true });
   }
   let msg = data.output || `Committed ${data.committed.length} file(s).`;
-  if (data.skipped.length) msg += `\n⚠ Skipped (no longer pending / changed): ${data.skipped.map(s => s.path).join(', ')}`;
+  if (data.skipped.length) msg += `\n⚠ Skipped: ${data.skipped.map(s => `${s.path} (${SKIP_REASONS[s.reason] || s.reason})`).join(', ')}`;
   toast(msg, 'ok');
   saveCommitDraft(state.project.id, '');   // committed — discard the saved draft
   state.selPath = null; state.diff = null;
@@ -3630,19 +3906,17 @@ async function doCommit({ message, paths = null }) {
 // longer pending) and ask whether to commit the rest. Resolves true to proceed.
 function confirmPartialCommit({ paths, skipped }) {
   return new Promise(resolve => {
-    const reasons = { changed: 'changed since approval', missing: 'no longer pending' };
     const overlay = document.createElement('div');
     overlay.className = 'modal-overlay';
     overlay.innerHTML = `
       <div class="modal">
-        <h3>Some approved files can’t be committed</h3>
-        <p class="warn-text">These files changed after you reviewed them (or are no longer
-        pending), so they will <b>not</b> be included:</p>
+        <h3>Some files can’t be committed</h3>
+        <p class="warn-text">These will <b>not</b> be included:</p>
         <div class="skip-list">${skipped.map(s => `
           <div class="skip-item"><span class="skip-path">${esc(s.path)}</span>
-          <span class="skip-why">${reasons[s.reason] || esc(s.reason)}</span></div>`).join('')}
+          <span class="skip-why">${SKIP_REASONS[s.reason] || esc(s.reason)}</span></div>`).join('')}
         </div>
-        <p class="warn-text">Re-review them to include them in a later commit.</p>
+        <p class="warn-text">Resolve or re-review them to include them in a later commit.</p>
         <div class="macts">
           <button class="btn" id="pc-cancel">Cancel</button>
           <button class="btn primary" id="pc-commit">Commit the other ${paths.length} file(s)</button>
@@ -3731,11 +4005,15 @@ function openMessagePicker(onPick) {
 // commit message. Commits exactly the checked files.
 function openCommitDialog() {
   const PAGE = 150;
-  // committable pending items (ignored / unchanged files aren't committable)
-  const candidates = state.files.filter(f => f.status !== 'ignored' && f.status !== 'unmodified');
-  if (!candidates.length) return toast('Nothing pending to commit.', 'ok');
+  // committable pending items (ignored / unchanged files aren't, nor is anything in conflict)
+  const pendingItems = state.files.filter(f => f.status !== 'ignored' && f.status !== 'unmodified');
+  const candidates = pendingItems.filter(f => !blockReason(f));
+  const nConflict = pendingItems.filter(f => f.status === 'conflicted').length;
+  if (!candidates.length) return toast(nConflict ? 'Nothing to commit until the conflicts are resolved.' : 'Nothing pending to commit.', 'ok');
+  const countText = () => `${selected.size} selected / ${candidates.length} pending`
+    + (nConflict ? ` · ${nConflict} in conflict, not listed` : '');
 
-  const selected = new Set(state.files.filter(f => f.review === 'approved').map(f => f.path));
+  const selected = new Set(candidates.filter(f => f.review === 'approved').map(f => f.path));
   let search = '';
   let page = 0;
   // local copies of the main list's filters (snapshot — editing them here doesn't
@@ -3828,7 +4106,7 @@ function openCommitDialog() {
         ${f.review ? `<span class="badge ${f.review}">${f.review}</span>` : ''}
       </label>`).join('');
     $('#ci-list', overlay).innerHTML = rows || `<div class="diff-msg">No files match “${esc(search)}”.</div>`;
-    $('#ci-count', overlay).textContent = `${selected.size} selected / ${candidates.length} pending`;
+    $('#ci-count', overlay).textContent = countText();
     $('#ci-pager', overlay).innerHTML = pages > 1
       ? `<button class="btn sm ghost" id="ci-prev" ${page === 0 ? 'disabled' : ''}>← Prev</button>
          <span class="ci-pageinfo">Page ${page + 1} of ${pages}</span>
@@ -3870,7 +4148,7 @@ function openCommitDialog() {
   listEl.onchange = e => {
     const row = e.target.closest('.ci-row'); if (!row) return;
     e.target.checked ? selected.add(row.dataset.path) : selected.delete(row.dataset.path);
-    $('#ci-count', overlay).textContent = `${selected.size} selected / ${candidates.length} pending`;
+    $('#ci-count', overlay).textContent = countText();
   };
   listEl.oncontextmenu = e => {
     const row = e.target.closest('.ci-row'); if (!row) return;
@@ -4254,7 +4532,7 @@ function onKeydown(e) {
   switch (e.key) {
     case 'j': case 'ArrowDown': e.preventDefault(); stepFile(1); break;
     case 'k': case 'ArrowUp': e.preventDefault(); stepFile(-1); break;
-    case 'a': if (f) { setReview(f, 'approved').then(() => stepFile(1)); } break;
+    case 'a': if (f) { const stay = blockReason(f); setReview(f, 'approved').then(() => { if (!stay) stepFile(1); }); } break;
     case 'r': if (f) openRejectModal(f); break;
     case 'Escape': closePanel(); break;
   }

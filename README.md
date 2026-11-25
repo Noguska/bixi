@@ -21,6 +21,9 @@ database, no Composer, no build step.
   Beyond Compare, FileMerge, …).
 - **Commit the approved set** with a message; unversioned approved files are
   `svn add`-ed first, then committed together.
+- **Resolve conflicts** — use mine or theirs (by line or whole file), edit, or mark
+  resolved. Tree conflicts spell out what each choice does on disk and what the next
+  commit would send.
 - **Check out from a URL** — create a new working copy from a repository URL
   (optionally at a specific revision or a shallow depth) and register it in one
   step, right from the dashboard.

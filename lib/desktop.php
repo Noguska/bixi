@@ -200,6 +200,24 @@ function desktop_diff(string $projectPath, string $rel): void {
     posix_spawn($argv);
 }
 
+/**
+ * Open a text-conflicted file for editing: in TortoiseSVN's conflict editor where
+ * that's installed, otherwise in the file's default program (the conflict markers are
+ * in the file itself). Returns 'tortoise' or 'open' to say which.
+ */
+function desktop_conflict_edit(string $abs): string {
+    $tortoise = os_family() === 'windows' ? find_tortoiseproc() : null;
+    if ($tortoise === null) {
+        desktop_open($abs);
+        return 'open';
+    }
+    // Switches stay unquoted — see desktop_diff().
+    $line = win_quote($tortoise) . ' /command:conflicteditor /path:' . win_quote(native_path($abs));
+    if (desktop_direct_ok()) win_run_line('start "" ' . $line);
+    else session_enqueue(['run', $line]);
+    return 'tortoise';
+}
+
 /** Open a path with its default associated program. */
 function desktop_open(string $abs): void {
     $os = os_family();
