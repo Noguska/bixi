@@ -470,6 +470,7 @@ function svn_status(string $path, bool $includeIgnored = false, bool $includeUnm
             'mtime' => ($mt = @filemtime($abs)) !== false ? $mt : null,
         ];
         if ($kinds) $row['conflict'] = ['kinds' => $kinds, 'item' => $item];
+        if ((string)$entry->{'wc-status'}['copied'] === 'true') $row['copied'] = true;   // added with history
         $files[] = $row;
     }
     // svn never descends into an unversioned directory — it reports only the dir
@@ -1662,30 +1663,45 @@ function add_already_versioned(string $err, string $projectPath, array $relPaths
 }
 
 /**
+ * Folders above $rel that aren't in the repository yet, outermost first. SVN refuses
+ * to commit a new file unless its new folders are in the same commit. $pending maps
+ * relpath => svn status for everything currently pending; $copied has the paths added
+ * with history as keys. Those are left out: committing one brings along everything it
+ * was copied with, so it has to be picked by the user.
+ */
+function new_parent_folders(string $rel, array $pending, array $copied): array {
+    $out = [];
+    for ($at = strpos($rel, '/'); $at !== false; $at = strpos($rel, '/', $at + 1)) {
+        $dir = substr($rel, 0, $at);
+        if (in_array($pending[$dir] ?? '', ['unversioned', 'added'], true) && !isset($copied[$dir])) $out[] = $dir;
+    }
+    return $out;
+}
+
+/**
  * Commit approved files. Adds unversioned ones first (with parents).
  * Returns svn commit output text.
  */
 function svn_commit(string $projectPath, array $relPaths, array $statuses, string $message): string {
-    // svn add for unversioned files so they can be committed
+    // svn add for unversioned files so they can be committed. Parents go before their
+    // contents, and --depth empty adds a folder by itself: a recursive add would take in
+    // the listed files too (svn then rejects them as already versioned) and schedule
+    // files nobody approved.
     $toAdd = [];
     foreach ($relPaths as $rel) {
         if (($statuses[$rel] ?? '') === 'unversioned') $toAdd[] = $rel;
     }
-    if ($toAdd) {
-        $r = svn_run(array_merge(['add', '--parents', '--'], $toAdd), $projectPath);
-        if ($r['code'] !== 0) {
-            // A target that became versioned between the status read and now (added
-            // in another client, say) makes svn add reject the whole batch without
-            // adding anything. Those targets already are what the add was for, so
-            // drop them and retry with the rest; anything else is a real failure.
-            $versioned = add_already_versioned($r['err'], $projectPath, $toAdd);
-            $rest = array_values(array_diff($toAdd, $versioned));
-            if (!$versioned) fail('svn add failed: ' . trim($r['err']), 500);
-            if ($rest) {
-                $r = svn_run(array_merge(['add', '--parents', '--'], $rest), $projectPath);
-                if ($r['code'] !== 0) fail('svn add failed: ' . trim($r['err']), 500);
-            }
-        }
+    sort($toAdd, SORT_STRING);
+    while ($toAdd) {
+        $r = svn_run(array_merge(['add', '--parents', '--depth', 'empty', '--'], $toAdd), $projectPath);
+        if ($r['code'] === 0) break;
+        // A target that became versioned between the status read and now (added in
+        // another client, say) makes svn add report failure, though it may well have
+        // added the others. Those targets already are what the add was for, so drop them
+        // and go again until none are left; anything else is a real failure.
+        $versioned = add_already_versioned($r['err'], $projectPath, $toAdd);
+        if (!$versioned) fail('svn add failed: ' . trim($r['err']), 500);
+        $toAdd = array_values(array_diff($toAdd, $versioned));
     }
 
     $targets = tempnam(sys_get_temp_dir(), 'svnci');

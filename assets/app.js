@@ -21,6 +21,7 @@ const REVERTABLE = new Set(['modified', 'added', 'deleted', 'missing', 'replaced
 const SKIP_REASONS = {
   changed: 'changed since approval', missing: 'no longer pending',
   conflict: 'in conflict', 'conflict-file': 'SVN conflict file',
+  'folder-rejected': 'its new folder is rejected',
 };
 
 const state = {

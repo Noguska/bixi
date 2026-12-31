@@ -906,8 +906,11 @@ switch ($action) {
         $pending = [];
         $conflicted = [];      // paths in conflict
         $treeDirs = [];        // folders in tree conflict — svn won't commit anything inside one
+        $copied = [];          // paths added with history
+        $newFolders = [];      // new folders the chosen files need in the same commit
         foreach (svn_status($project['path']) as $f) {
             $pending[$f['path']] = $f['status'];
+            if (!empty($f['copied'])) $copied[$f['path']] = true;
             if (!isset($f['conflict'])) continue;
             $conflicted[] = $f['path'];
             if ($f['path'] !== '.' && in_array('tree', $f['conflict']['kinds'], true)) $treeDirs[] = $f['path'] . '/';
@@ -935,6 +938,7 @@ switch ($action) {
                 }
                 $paths[] = $rel;
                 $statuses[$rel] = $pending[$rel];
+                foreach (new_parent_folders($rel, $pending, $copied) as $dir) $newFolders[$dir] = $pending[$dir];
             }
             if (!$paths) fail('Nothing to commit: every selected file is in conflict or no longer pending.');
         } else {
@@ -954,8 +958,16 @@ switch ($action) {
                     $skipped[] = ['path' => $rel, 'reason' => 'changed']; // changed since approval
                     continue;
                 }
+                $dirs = new_parent_folders((string)$rel, $pending, $copied);
+                foreach ($dirs as $dir) {
+                    if (($data['entries'][$dir]['status'] ?? '') === 'rejected') {
+                        $skipped[] = ['path' => $rel, 'reason' => 'folder-rejected'];
+                        continue 2;
+                    }
+                }
                 $paths[] = $rel;
                 $statuses[$rel] = $pending[$rel];
+                foreach ($dirs as $dir) $newFolders[$dir] = $pending[$dir];
             }
             if (!$paths) fail('Nothing to commit: no valid approved files' .
                 ($skipped ? ' (' . count($skipped) . ' in conflict, no longer pending, or changed since approval)' : ''));
@@ -968,6 +980,14 @@ switch ($action) {
         if ($skipped && !$force) {
             json_out(['ok' => true, 'needsConfirm' => true,
                       'paths' => $paths, 'skipped' => $skipped]);
+        }
+
+        // New folders go along with the files in them, picked or not: SVN can't add one
+        // without the other.
+        foreach ($newFolders as $dir => $status) {
+            if (isset($statuses[$dir])) continue;
+            $paths[] = (string)$dir;
+            $statuses[$dir] = $status;
         }
 
         $output = svn_commit($project['path'], $paths, $statuses, $message);
